@@ -233,7 +233,8 @@
     state.observedOps.set(tel.op, {
       count: prev.count + 1,
       status: tel.status ?? prev.status,
-      host: tel.host || prev.host
+      host: tel.host || prev.host,
+      category: tel.category
     });
 
     if (tel.kind === 'http_error' || (Number.isFinite(tel.status) && tel.status >= 400)) {
@@ -724,7 +725,6 @@
   }
 
   async function detectActiveAccount() {
-    requestMainHandshake();
     for (let attempt = 0; attempt < 20; attempt++) {
       const detected = tryReadDomActiveAccount();
       if (detected) {
@@ -733,6 +733,38 @@
       await sleep(250);
     }
     return null;
+  }
+
+  let didReplayAccessTelemetry = false;
+
+  async function checkXAccess(waitForAccount) {
+    let observerReady = false;
+    const onObserverReady = () => {
+      observerReady = true;
+    };
+    document.addEventListener('x-tracker:observer-ready', onObserverReady);
+    document.dispatchEvent(new CustomEvent('x-tracker:observer-probe'));
+    document.removeEventListener('x-tracker:observer-ready', onObserverReady);
+    if (observerReady && !didReplayAccessTelemetry) {
+      didReplayAccessTelemetry = true;
+      requestMainHandshake();
+    }
+
+    const account = waitForAccount ? await detectActiveAccount() : tryReadDomActiveAccount();
+    const pageIssue = detectScopedPageIssue();
+    const signedOut = pageIssue?.code === 'not_logged_in' ||
+      Boolean(!account && document.querySelector('a[href="/login"], a[href="/i/flow/login"]'));
+    const failedRequests = [...state.observedOps.values()].some(
+      (op) => op.category === 'core' && op.status === 0
+    );
+    return {
+      account,
+      signedOut,
+      observerReady,
+      failedRequests,
+      pageIssue: pageIssue?.code,
+      pageReady: Boolean(document.querySelector('[data-testid="primaryColumn"], [data-testid="SideNav_AccountSwitcher_Button"]'))
+    };
   }
 
   // ================== Guided Scroll + Hybrid Collection Loop ==================
@@ -1338,10 +1370,10 @@
         sendResponse({ ok: true, running: state.running });
         return false;
 
-      case 'detectActiveAccount':
-        detectActiveAccount()
-          .then((account) => sendResponse({ account }))
-          .catch(() => sendResponse({ account: null }));
+      case 'checkXAccess':
+        checkXAccess(message.waitForAccount)
+          .then(sendResponse)
+          .catch(() => sendResponse({ error: true }));
         return true;
 
       case 'probeProfileDom':

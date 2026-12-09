@@ -187,6 +187,10 @@
     }
   });
 
+  document.addEventListener('x-tracker:observer-probe', () => {
+    document.dispatchEvent(new CustomEvent('x-tracker:observer-ready'));
+  });
+
   document.addEventListener('x-tracker:handshake', () => {
     for (const envelope of recentPayloads) {
       try {
@@ -282,7 +286,7 @@
 
         return response;
       } catch (err) {
-        if (opInfo) {
+        if (opInfo && err?.name !== 'AbortError') {
           emitTelemetry({
             kind: 'http_error',
             op: opInfo.op,
@@ -311,6 +315,18 @@
     const opInfo = resolveOpInfo(this.__xTrackerUrl);
     if (opInfo) {
       const startedAt = Date.now();
+      const listeners = new AbortController();
+      this.addEventListener('loadend', () => listeners.abort(), { once: true });
+      this.addEventListener('error', () => {
+        emitTelemetry({
+          kind: 'http_error',
+          op: opInfo.op,
+          category: opInfo.category,
+          host: opInfo.host,
+          status: 0,
+          durationMs: Date.now() - startedAt
+        });
+      }, { once: true, signal: listeners.signal });
       this.addEventListener(
         'load',
         function onLoad() {
@@ -363,7 +379,7 @@
             // Ignore XHR error cleanly
           }
         },
-        { once: true }
+        { once: true, signal: listeners.signal }
       );
     }
     return origSend.apply(this, arguments);

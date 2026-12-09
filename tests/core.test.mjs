@@ -25,9 +25,57 @@ import {
   appendAppLogs,
   listAppLogs
 } from '../shared/db.js';
+import { initDialogs, openAddAccountDialog } from '../sidepanel/dialogs.js';
 
 const require = createRequire(import.meta.url);
 const graphqlParser = require('../content/graphql-parser.js');
+
+test('Add Account saves the detected handle and cancels without reusing the previous result', async (t) => {
+  const dialog = Object.assign(new EventTarget(), {
+    returnValue: '',
+    showModal() { this.open = true; },
+    close(value) {
+      this.open = false;
+      if (value !== undefined) this.returnValue = value;
+      this.dispatchEvent(new Event('close'));
+    }
+  });
+  const form = new EventTarget();
+  const input = { value: '', focus() {}, removeAttribute() {} };
+  const detectButton = new EventTarget();
+  const elements = {
+    addAccountDialog: dialog,
+    addAccountForm: form,
+    addAccountInput: input,
+    addAccountError: {},
+    detectAccountInDialogBtn: detectButton
+  };
+  const originalDocument = globalThis.document;
+  const originalDialog = globalThis.HTMLDialogElement;
+  globalThis.document = {
+    getElementById: (id) => elements[id],
+    querySelectorAll: (selector) => selector === 'dialog' ? [dialog] : []
+  };
+  globalThis.HTMLDialogElement = class {};
+  t.after(() => {
+    globalThis.document = originalDocument;
+    globalThis.HTMLDialogElement = originalDialog;
+  });
+
+  initDialogs();
+  const saved = openAddAccountDialog(async () => ({ username: 'Alice' }));
+  detectButton.dispatchEvent(new Event('click'));
+  await Promise.resolve();
+  const submit = new Event('submit', { cancelable: true });
+  form.dispatchEvent(submit);
+  assert.equal(submit.defaultPrevented, true);
+  assert.equal(await saved, 'alice');
+
+  const cancelled = openAddAccountDialog(async () => null);
+  input.value = 'bob';
+  dialog.close();
+  assert.equal(await cancelled, null);
+});
 
 test('normalizeHandle and makeCanonicalId prefer immutable restId', () => {
   assert.equal(normalizeHandle(' @Alice_99 '), 'alice_99');
@@ -747,6 +795,9 @@ test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP
       if (!docListeners.has(name)) docListeners.set(name, []);
       docListeners.get(name).push(fn);
     },
+    removeEventListener: (name, fn) => {
+      docListeners.set(name, (docListeners.get(name) || []).filter((listener) => listener !== fn));
+    },
     dispatchEvent: (ev) => {
       for (const fn of docListeners.get(ev.type) || []) fn(ev);
     }
@@ -802,6 +853,21 @@ test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP
   sandbox.__XTrackerGraphQL = parserSandbox.__XTrackerGraphQL;
 
   vm.runInNewContext(scraperCode, sandbox);
+
+  const checkAccess = () => new Promise((resolve) => runtimeListener({ action: 'checkXAccess' }, {}, resolve));
+  assert.equal((await checkAccess()).observerReady, false);
+  docObj.addEventListener('x-tracker:observer-probe', () => {
+    docObj.dispatchEvent({ type: 'x-tracker:observer-ready' });
+  });
+  const observeRequest = (status) => docObj.dispatchEvent({
+    type: 'x-tracker:telemetry',
+    detail: { op: 'Followers', category: 'core', status }
+  });
+  observeRequest(0);
+  assert.equal((await checkAccess()).observerReady, true);
+  assert.equal((await checkAccess()).failedRequests, true);
+  observeRequest(200);
+  assert.equal((await checkAccess()).failedRequests, false);
 
   let startAck = null;
   runtimeListener(

@@ -231,6 +231,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       case 'detectActiveXAccount':
         return await detectActiveXAccount();
 
+      case 'checkXAccess':
+        return await detectActiveXAccount({ existingTabOnly: true });
+
       case 'checkUnfollowerReasons':
         return await checkUnfollowerReasons(request.accountKey, request.handles || []);
 
@@ -1107,22 +1110,26 @@ async function runAutoScanCycle(forceRun = false) {
 
 // ================== Active Account Detection, Reason Probe & Passive Captures ==================
 
-async function detectActiveXAccount() {
+async function detectActiveXAccount({ existingTabOnly = false } = {}) {
   const tabs = await chrome.tabs.query({ url: ['*://x.com/*', '*://twitter.com/*'] });
   // Prefer a non-login/non-settings X tab if multiple are open
   const isNormalXTab = (t) =>
     t?.url && !t.url.includes('/i/flow/login') && !t.url.includes('/login');
   let targetTab = tabs.find((t) => t.active && isNormalXTab(t)) || tabs.find(isNormalXTab) || tabs[0] || null;
-  let createdTemp = false;
-
-  if (!targetTab) {
-    const created = await chrome.tabs.create({ url: 'https://x.com/home', active: false });
-    await waitForInitialTabComplete(created.id, SCAN_PAGE_TIMEOUT_MS);
-    targetTab = created;
-    createdTemp = true;
-  }
+  let temporaryTabId;
 
   try {
+    if (!targetTab) {
+      if (existingTabOnly) return { status: 'ok', checked: false };
+      const created = await chrome.tabs.create({ url: 'https://x.com/home', active: false });
+      temporaryTabId = created.id;
+      targetTab = await waitForInitialTabComplete(created.id, SCAN_PAGE_TIMEOUT_MS);
+    }
+    if (targetTab.status !== 'complete') {
+      if (existingTabOnly) return { status: 'ok', checked: false };
+      targetTab = await waitForInitialTabComplete(targetTab.id, SCAN_PAGE_TIMEOUT_MS);
+    }
+
     // 1. Fast MAIN-world __INITIAL_STATE__ check (works even if tab predates extension reload)
     const [mainProbe] = await chrome.scripting.executeScript({
       target: { tabId: targetTab.id },
@@ -1147,33 +1154,41 @@ async function detectActiveXAccount() {
       }
     }).catch(() => [null]);
 
-    if (mainProbe?.result?.username) {
-      swLog('info', 'detect.account_ok', `Detected @${mainProbe.result.username} via MAIN state`, null, {
-        accountKey: mainProbe.result.username
+    const mainAccount = mainProbe?.result;
+    let access;
+    try {
+      await ensureContentScripts(targetTab.id);
+      access = await chrome.tabs.sendMessage(targetTab.id, {
+        action: 'checkXAccess',
+        waitForAccount: !mainAccount
       });
-      return { status: 'ok', account: mainProbe.result };
+    } catch {
+      // Report tab access only if the tab is still on the same loaded X page.
+    }
+    const freshTab = await chrome.tabs.get(targetTab.id).catch(() => null);
+    if (freshTab?.status !== 'complete' || freshTab.url !== targetTab.url) {
+      return { status: 'ok', checked: false, message: 'X is loading. Try again once the page is ready.' };
     }
 
-    // 2. Fallback to ISOLATED scraper DOM + Viewer polling
-    await ensureContentScripts(targetTab.id);
-    const res = await chrome.tabs.sendMessage(targetTab.id, { action: 'detectActiveAccount' });
-    if (!res?.account) {
-      const freshTab = await chrome.tabs.get(targetTab.id).catch(() => null);
-      const url = freshTab?.url || '';
-      if (url.includes('/login') || url.includes('/i/flow/login')) {
-        swLog('warn', 'detect.not_logged_in', 'X tab redirected to login', { url });
-        return { status: 'ok', account: null, reason: 'not_logged_in' };
-      }
-      swLog('warn', 'detect.account_missing', 'No logged-in account found on X tab', { url });
+    const account = mainAccount || access?.account || null;
+    const reason = !account && (access?.signedOut || !isNormalXTab(freshTab)) ? 'not_logged_in' : access?.pageIssue;
+    const issues = [];
+    if (!access || access.error) {
+      issues.push('tab_access');
     } else {
-      swLog('info', 'detect.account_ok', `Detected @${res.account.username} via DOM/Viewer`, null, {
-        accountKey: res.account.username
+      if (!access.observerReady) issues.push('observer');
+      if (access.failedRequests) issues.push('requests');
+      if (!account && !reason && !access.pageReady) issues.push('page');
+    }
+    if (!existingTabOnly && account) {
+      swLog('info', 'detect.account_ok', `Detected @${account.username}`, null, {
+        accountKey: account.username
       });
     }
-    return { status: 'ok', account: res?.account || null };
+    return { status: 'ok', checked: true, account, reason, issues };
   } finally {
-    if (createdTemp && targetTab?.id) {
-      await chrome.tabs.remove(targetTab.id).catch(() => {});
+    if (temporaryTabId != null) {
+      await chrome.tabs.remove(temporaryTabId).catch(() => {});
     }
   }
 }

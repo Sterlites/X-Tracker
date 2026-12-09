@@ -1345,6 +1345,59 @@ function createEmptyState(title, message) {
 
 // ================== Actions & Settings ==================
 
+let xAccessCheck = null;
+
+async function showXAccessResult(result) {
+  if (!result?.checked) return '';
+  const brave = await navigator.brave?.isBrave?.().catch(() => false);
+  const steps = [];
+  const issues = result.issues || [];
+  if (issues.includes('tab_access')) {
+    steps.push('X Tracker could not connect to the X tab. Allow this extension to access the site and reload X.');
+  }
+  if (issues.includes('observer') || issues.includes('page')) {
+    steps.push(brave
+      ? 'X page scripts or scan capture are unavailable. In Shields for the X tab, turn off Block scripts and reload.'
+      : 'X page scripts or scan capture are unavailable. Allow JavaScript on the X tab and reload.');
+  }
+  if (issues.includes('requests')) {
+    steps.push(brave
+      ? 'Some X requests used by scans failed. Check Shields → Trackers & ads blocking for the X tab, try Standard if using Aggressive, and reload.'
+      : 'Some X requests used by scans failed. Check your connection and any content blocker for the X tab, then reload.');
+  }
+  if (result.reason === 'not_logged_in') {
+    steps.push(brave
+      ? 'Sign in on the X tab. If sign-in keeps resetting, check that Shields allows first-party cookies for X.'
+      : 'Sign in on the X tab. If sign-in keeps resetting, check that your browser allows first-party cookies for X.');
+  }
+  const warning = document.getElementById('xAccessWarning');
+  const message = document.getElementById('xAccessMessage');
+  const text = steps.join(' ');
+  warning.hidden = !text;
+  if (message.textContent !== text) message.textContent = text;
+  return text;
+}
+
+function checkXAccess() {
+  if (xAccessCheck) return xAccessCheck;
+  const button = document.getElementById('recheckXAccessBtn');
+  button.disabled = true;
+  xAccessCheck = sendMsg({ action: 'checkXAccess' })
+    .then(showXAccessResult)
+    .catch(() => {})
+    .finally(() => {
+      xAccessCheck = null;
+      button.disabled = false;
+    });
+  return xAccessCheck;
+}
+
+async function detectAccountForPanel() {
+  const result = await sendMsg({ action: 'detectActiveXAccount' });
+  const warning = await showXAccessResult(result);
+  return { ...result, message: warning || result?.message };
+}
+
 async function triggerScan(scanType, resumeScanId = null) {
   if (!appState.currentUser) {
     showToast('Add an X account first.', 'warn');
@@ -1369,7 +1422,8 @@ async function triggerScan(scanType, resumeScanId = null) {
 
 async function handleAddAccountFlow() {
   const handle = await openAddAccountDialog(async () => {
-    const res = await sendMsg({ action: 'detectActiveXAccount' });
+    const res = await detectAccountForPanel();
+    if (!res?.account && res?.message) throw new Error(res.message);
     return res?.account || null;
   });
 
@@ -1458,7 +1512,7 @@ function setupEventHandlers() {
 
   document.getElementById('menuDetectAccountBtn')?.addEventListener('click', async () => {
     document.getElementById('accountMenuPopover')?.hidePopover();
-    const res = await sendMsg({ action: 'detectActiveXAccount' });
+    const res = await detectAccountForPanel();
     if (res?.account?.username) {
       await upsertAccount(res.account.username, res.account);
       await setLocalStorage({ [STORAGE_KEYS.currentUser]: res.account.username });
@@ -1644,6 +1698,18 @@ function setupEventHandlers() {
 
   // Reactive storage updates (eliminates 1-second polling!)
   if (HAS_EXTENSION_API) {
+    const isXTab = (url) => /^https:\/\/(?:x|twitter)\.com\//i.test(url || '');
+    document.getElementById('recheckXAccessBtn').addEventListener('click', checkXAccess);
+    window.addEventListener('focus', checkXAccess);
+    chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
+      if (change.status === 'complete' && isXTab(tab.url)) {
+        if (xAccessCheck) void xAccessCheck.then(checkXAccess);
+        else void checkXAccess();
+      }
+    });
+    window.setInterval(() => {
+      if (!document.hidden && !document.getElementById('xAccessWarning').hidden) void checkXAccess();
+    }, 5000);
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
       if (changes[STORAGE_KEYS.scanState]) {
@@ -1669,5 +1735,6 @@ function setupEventHandlers() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   setupEventHandlers();
+  if (HAS_EXTENSION_API) void checkXAccess();
   await refreshAllData();
 });

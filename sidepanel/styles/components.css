@@ -276,6 +276,24 @@
     transition: width 0.2s ease;
   }
 
+  .x-access-warning {
+    margin-block-end: var(--space-3);
+    padding: var(--space-3);
+    border: 1px solid var(--tone-warn-border);
+    border-radius: var(--radius-md);
+    background: var(--tone-warn-bg);
+    color: var(--tone-warn-fg);
+  }
+
+  .x-access-warning p {
+    margin: 0 0 var(--space-2);
+  }
+
+  .x-access-warning a {
+    color: inherit;
+    margin-inline-end: var(--space-3);
+  }
+
   .checkpoint-banner {
     display: flex;
     align-items: center;

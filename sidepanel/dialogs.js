@@ -44,12 +44,6 @@ export function initDialogs() {
       if (dlg?.open) dlg.close('');
     });
   });
-
-  document.querySelectorAll('dialog').forEach((dlg) => {
-    dlg.addEventListener('close', () => {
-      dlg.returnValue = '';
-    });
-  });
 }
 
 /**
@@ -74,6 +68,7 @@ export function showConfirmDialog({ title = 'Confirm Action', message, confirmLa
       dlg.removeEventListener('close', onClose);
       resolve(confirmed);
     };
+    dlg.returnValue = '';
     dlg.addEventListener('close', onClose);
     dlg.showModal();
   });
@@ -125,9 +120,9 @@ export function openAddAccountDialog(onDetectActive) {
     };
 
     const onSubmit = (e) => {
+      e.preventDefault();
       const clean = normalizeHandle(input.value);
       if (!isValidHandle(clean)) {
-        e.preventDefault();
         input.setAttribute('aria-invalid', 'true');
         errorEl.textContent = 'Enter a valid 1–15 character X handle (letters, numbers, underscores).';
         errorEl.hidden = false;
@@ -144,6 +139,7 @@ export function openAddAccountDialog(onDetectActive) {
       resolve(saved);
     };
 
+    dlg.returnValue = '';
     detectBtn.addEventListener('click', onDetectClick);
     form.addEventListener('submit', onSubmit);
     dlg.addEventListener('close', onClose);
