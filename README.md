@@ -312,10 +312,6 @@ We built X Tracker with a strict **Privacy-First** architecture:
 
 ### Beginner Gotchas & Setup Questions
 
-#### X Tracker shows an X access warning in Brave
-
-Open the X tab and follow the warning for the affected feature. For missing page scripts, check **Block scripts** in the tab's Shields controls. For failed scan requests, try **Standard** tracker blocking if the site uses **Aggressive**. If sign-in keeps resetting, check that X can use its own cookies. Reload X after changing a setting. The side panel rechecks automatically, or you can select **Check again**.
-
 #### ❓ Error: *"Manifest file is missing or unreadable"*
 - **Cause**: You selected the outer zip folder or a parent folder instead of the folder that directly contains `manifest.json`.
 - **Fix**: Open the folder in File Explorer / Finder. Make sure you see `manifest.json` right in front of you. In the "Load unpacked" dialog, select that exact folder.

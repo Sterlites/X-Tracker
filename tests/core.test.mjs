@@ -943,20 +943,14 @@ test('scraper accepts REST Following users and ignores rate-limit reset on HTTP 
   assert.equal(profile.followers, null);
   assert.equal(profile.following, 1482);
 
-  const checkAccess = () => new Promise((resolve) => runtimeListener({ action: 'checkXAccess' }, {}, resolve));
-  assert.equal((await checkAccess()).observerReady, false);
-  docObj.addEventListener('x-tracker:observer-probe', () => {
-    docObj.dispatchEvent({ type: 'x-tracker:observer-ready' });
-  });
-  const observeRequest = (status) => docObj.dispatchEvent({
-    type: 'x-tracker:telemetry',
-    detail: { op: 'Followers', category: 'core', status }
-  });
-  observeRequest(0);
-  assert.equal((await checkAccess()).observerReady, true);
-  assert.equal((await checkAccess()).failedRequests, true);
-  observeRequest(200);
-  assert.equal((await checkAccess()).failedRequests, false);
+  docObj.querySelector = (selector) => selector === '[data-testid="AppTabBar_Profile_Link"]'
+    ? { getAttribute: () => '/rel_user' }
+    : null;
+  const detection = await new Promise((resolve) => runtimeListener(
+    { action: 'detectActiveAccount' }, {}, resolve
+  ));
+  assert.equal(detection.account.username, 'rel_user');
+  docObj.querySelector = () => null;
 
   let startAck = null;
   runtimeListener(

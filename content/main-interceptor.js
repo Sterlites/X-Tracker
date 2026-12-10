@@ -187,10 +187,6 @@
     }
   });
 
-  document.addEventListener('x-tracker:observer-probe', () => {
-    document.dispatchEvent(new CustomEvent('x-tracker:observer-ready'));
-  });
-
   document.addEventListener('x-tracker:handshake', () => {
     for (const envelope of recentPayloads) {
       try {

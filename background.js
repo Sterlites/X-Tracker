@@ -234,9 +234,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       case 'detectActiveXAccount':
         return await detectActiveXAccount();
 
-      case 'checkXAccess':
-        return await detectActiveXAccount({ existingTabOnly: true });
-
       case 'checkUnfollowerReasons':
         return await checkUnfollowerReasons(request.accountKey, request.handles || []);
 
@@ -1175,7 +1172,7 @@ async function runAutoScanCycle(forceRun = false) {
 
 // ================== Active Account Detection, Reason Probe & Passive Captures ==================
 
-async function detectActiveXAccount({ existingTabOnly = false } = {}) {
+async function detectActiveXAccount() {
   const tabs = await chrome.tabs.query({ url: ['*://x.com/*', '*://twitter.com/*'] });
   // Prefer a non-login/non-settings X tab if multiple are open
   const isNormalXTab = (t) =>
@@ -1185,13 +1182,11 @@ async function detectActiveXAccount({ existingTabOnly = false } = {}) {
 
   try {
     if (!targetTab) {
-      if (existingTabOnly) return { status: 'ok', checked: false };
       const created = await chrome.tabs.create({ url: 'https://x.com/home', active: false });
       temporaryTabId = created.id;
       targetTab = await waitForInitialTabComplete(created.id, SCAN_PAGE_TIMEOUT_MS);
     }
     if (targetTab.status !== 'complete') {
-      if (existingTabOnly) return { status: 'ok', checked: false };
       targetTab = await waitForInitialTabComplete(targetTab.id, SCAN_PAGE_TIMEOUT_MS);
     }
 
@@ -1219,38 +1214,27 @@ async function detectActiveXAccount({ existingTabOnly = false } = {}) {
       }
     }).catch(() => [null]);
 
-    const mainAccount = mainProbe?.result;
-    let access;
-    try {
+    let account = mainProbe?.result || null;
+    let signedOut = !isNormalXTab(targetTab);
+    if (!account && !signedOut) {
       await ensureContentScripts(targetTab.id);
-      access = await chrome.tabs.sendMessage(targetTab.id, {
-        action: 'checkXAccess',
-        waitForAccount: !mainAccount
-      });
-    } catch {
-      // Report tab access only if the tab is still on the same loaded X page.
+      const detected = await chrome.tabs.sendMessage(targetTab.id, { action: 'detectActiveAccount' });
+      account = detected?.account || null;
+      signedOut = Boolean(detected?.signedOut);
     }
     const freshTab = await chrome.tabs.get(targetTab.id).catch(() => null);
     if (freshTab?.status !== 'complete' || freshTab.url !== targetTab.url) {
-      return { status: 'ok', checked: false, message: 'X is loading. Try again once the page is ready.' };
+      return { status: 'ok', message: 'X is loading. Try again once the page is ready.' };
     }
 
-    const account = mainAccount || access?.account || null;
-    const reason = !account && (access?.signedOut || !isNormalXTab(freshTab)) ? 'not_logged_in' : access?.pageIssue;
-    const issues = [];
-    if (!access || access.error) {
-      issues.push('tab_access');
-    } else {
-      if (!access.observerReady) issues.push('observer');
-      if (access.failedRequests) issues.push('requests');
-      if (!account && !reason && !access.pageReady) issues.push('page');
-    }
-    if (!existingTabOnly && account) {
+    if (account) {
       swLog('info', 'detect.account_ok', `Detected @${account.username}`, null, {
         accountKey: account.username
       });
+    } else if (signedOut) {
+      return { status: 'ok', account: null, reason: 'not_logged_in', message: 'X tab is signed out. Log in to x.com first.' };
     }
-    return { status: 'ok', checked: true, account, reason, issues };
+    return { status: 'ok', account };
   } finally {
     if (temporaryTabId != null) {
       await chrome.tabs.remove(temporaryTabId).catch(() => {});

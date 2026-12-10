@@ -210,7 +210,6 @@
       count: prev.count + 1,
       status: tel.status ?? prev.status,
       host: tel.host || prev.host,
-      category: tel.category,
       responseError: tel.kind === 'gql_matched' ? tel.error || null : null
     });
 
@@ -729,46 +728,17 @@
   }
 
   async function detectActiveAccount() {
+    requestMainHandshake();
     for (let attempt = 0; attempt < 20; attempt++) {
       const detected = tryReadDomActiveAccount();
       if (detected) {
-        return detected;
+        return { account: detected };
       }
       await sleep(250);
     }
-    return null;
-  }
-
-  let didReplayAccessTelemetry = false;
-
-  async function checkXAccess(waitForAccount) {
-    let observerReady = false;
-    const onObserverReady = () => {
-      observerReady = true;
-    };
-    document.addEventListener('x-tracker:observer-ready', onObserverReady);
-    document.dispatchEvent(new CustomEvent('x-tracker:observer-probe'));
-    document.removeEventListener('x-tracker:observer-ready', onObserverReady);
-    if (observerReady && !didReplayAccessTelemetry) {
-      didReplayAccessTelemetry = true;
-      requestMainHandshake();
-    }
-
-    const account = waitForAccount ? await detectActiveAccount() : tryReadDomActiveAccount();
-    const pageIssue = detectScopedPageIssue();
-    const signedOut = pageIssue?.code === 'not_logged_in' ||
-      Boolean(!account && document.querySelector('a[href="/login"], a[href="/i/flow/login"]'));
-    const failedRequests = [...state.observedOps.values()].some(
-      (op) => op.category === 'core' && op.status === 0
-    );
-    return {
-      account,
-      signedOut,
-      observerReady,
-      failedRequests,
-      pageIssue: pageIssue?.code,
-      pageReady: Boolean(document.querySelector('[data-testid="primaryColumn"], [data-testid="SideNav_AccountSwitcher_Button"]'))
-    };
+    const signedOut = /^(?:\/i\/flow)?\/login(?:\/|$)/.test(location.pathname) ||
+      Boolean(document.querySelector('a[href="/login"], a[href="/i/flow/login"]'));
+    return { account: null, signedOut };
   }
 
   // ================== Guided Scroll + Hybrid Collection Loop ==================
@@ -887,7 +857,7 @@
     const listRequests = (config.listOperations || []).map((op) => state.observedOps.get(op));
     const statuses = listRequests.map((request) => request?.status);
     if (statuses.includes(0)) {
-      throw new Error(`The X ${label} request failed before receiving a response. Check the connection and any content blocking for this X tab, then reopen the list.`);
+      throw new Error(`The X ${label} request failed before receiving a response. Reload the list on X and try again.`);
     }
     if (statuses.includes(401) || statuses.includes(403)) {
       throw new Error(`X denied access to the ${label} list. Open the list on X and confirm you can view it while signed in.`);
@@ -1393,8 +1363,8 @@
         sendResponse({ ok: true, running: state.running });
         return false;
 
-      case 'checkXAccess':
-        checkXAccess(message.waitForAccount)
+      case 'detectActiveAccount':
+        detectActiveAccount()
           .then(sendResponse)
           .catch(() => sendResponse({ error: true }));
         return true;
