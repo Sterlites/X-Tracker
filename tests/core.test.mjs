@@ -400,6 +400,9 @@ test('service worker preserves scan errors and starts Following only after Follo
   const events = [];
   let activeTabId = 10;
   let hasProfileListLink = false;
+  let listUrlIsTransient = false;
+  let followingTabError = null;
+  let accountProbeResult = null;
 
   const makeReq = (executor) => {
     const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
@@ -505,7 +508,9 @@ test('service worker preserves scan errors and starts Following only after Follo
       onAlarm: { addListener: () => {} }
     },
     notifications: { create: async () => {}, onClicked: { addListener: () => {} } },
-    scripting: { executeScript: async () => [] },
+    scripting: {
+      executeScript: async ({ func }) => func ? [{ result: accountProbeResult }] : []
+    },
     runtime: {
       onInstalled: { addListener: () => {} },
       onStartup: { addListener: () => {} },
@@ -513,8 +518,15 @@ test('service worker preserves scan errors and starts Following only after Follo
       getURL: (p) => p
     },
     tabs: {
-      query: async (q) => (q?.active ? [{ id: activeTabId, url: 'https://x.com/home' }] : [{ id: 10, url: 'https://x.com/home' }]),
+      query: async (q) => [{
+        id: q?.active ? activeTabId : 10,
+        url: 'https://x.com/home',
+        status: 'complete'
+      }],
       create: async ({ url, active }) => {
+        if (followingTabError && new URL(url).pathname.endsWith('/following')) {
+          throw new Error(followingTabError);
+        }
         const id = 99;
         tabUrls.set(id, url);
         if (active) activeTabId = id;
@@ -524,7 +536,16 @@ test('service worker preserves scan errors and starts Following only after Follo
         }, 0);
         return { id, url, status: 'loading' };
       },
-      get: async (id) => ({ id, url: tabUrls.get(id) || 'https://x.com/home', status: 'complete' }),
+      get: async (id) => {
+        if (id === 99 && listUrlIsTransient) {
+          listUrlIsTransient = false;
+          return { id, url: 'not a URL', status: 'complete' };
+        }
+        if (id === 10 && accountProbeResult) {
+          return { id, url: 'https://x.com/explore', status: 'loading' };
+        }
+        return { id, url: tabUrls.get(id) || 'https://x.com/home', status: 'complete' };
+      },
       update: async (id, patch) => {
         if (patch?.active) activeTabId = id;
         if (patch?.url) tabUrls.set(id, patch.url);
@@ -545,7 +566,8 @@ test('service worker preserves scan errors and starts Following only after Follo
         if (msg.action === 'pingScraper') return { ok: true };
         if (msg.action === 'probeProfileDom') return { followers: 12, following: 5, source: 'dom' };
         if (msg.action === 'openProfileList' && hasProfileListLink) {
-          tabUrls.set(id, new URL(msg.path, tabUrls.get(id)).href);
+          tabUrls.set(id, new URL(msg.path.replace('/alice/', '/Alice/'), tabUrls.get(id)).href);
+          listUrlIsTransient = true;
           events.push(`profile.link:${msg.path}`);
           return { clicked: true };
         }
@@ -593,6 +615,13 @@ test('service worker preserves scan errors and starts Following only after Follo
     const dbMod = await import('../shared/db.js');
     const dispatch = (msg) => new Promise((resolve) => listeners.onMessage(msg, {}, resolve));
 
+    accountProbeResult = { username: 'alice', restId: '10' };
+    assert.deepEqual(await dispatch({ action: 'detectActiveXAccount' }), {
+      status: 'ok',
+      account: accountProbeResult
+    });
+    accountProbeResult = null;
+
     const startRes = await dispatch({ action: 'syncFollowersAndFollowing', username: 'alice' });
     assert.equal(startRes.status, 'scanning');
     assert.equal(activeTabId, 99);
@@ -636,8 +665,11 @@ test('service worker preserves scan errors and starts Following only after Follo
       users: Array.from({ length: count }, (_, index) => ({ username: `user_${index}` }))
     });
     hasProfileListLink = true;
+    const beforeNativeNavigation = events.length;
     const sync = await dispatch({ action: 'syncFollowersAndFollowing', username: 'alice' });
+    assert.equal(sync.status, 'scanning');
     assert.ok(events.includes('profile.link:/alice/followers'));
+    assert.ok(!events.slice(beforeNativeNavigation).some((event) => event.startsWith('tabs.update:')));
     assert.equal(localStore.get('scanLiveState').batchStep, 1);
     const followerResult = await finish(sync.scanId, 'followers', 12);
     assert.equal(followerResult.status, 'ok', followerResult.message);
@@ -658,6 +690,15 @@ test('service worker preserves scan errors and starts Following only after Follo
     assert.equal(dashboard.following.length, 5);
     await dispatch({ action: 'scanProgress', scanId: following.scanId, progress: 90 });
     assert.equal(localStore.get('scanLiveState').status, 'complete');
+
+    const retry = await dispatch({ action: 'syncFollowersAndFollowing', username: 'alice' });
+    followingTabError = 'Simulated Following tab creation failure.';
+    const chainError = await finish(retry.scanId, 'followers', 12);
+    assert.equal(chainError.status, 'error');
+    assert.equal(chainError.message, followingTabError);
+    assert.equal(chainError.snapshot.isComplete, true);
+    assert.equal(localStore.get('scanLiveState').error, followingTabError);
+    assert.equal(sessionStore.has('activeScanSession'), false);
   } finally {
     delete globalThis.chrome;
     delete globalThis.indexedDB;
@@ -942,6 +983,18 @@ test('scraper accepts REST Following users and ignores rate-limit reset on HTTP 
   ));
   assert.equal(profile.followers, null);
   assert.equal(profile.following, 1482);
+
+  const clickedLinks = [];
+  docObj.body.querySelectorAll = () => [
+    { href: 'https://[invalid' },
+    { href: 'https://example.com/rel_user/following', click: () => clickedLinks.push('external') },
+    { href: 'https://x.com/rel_user/following', click: () => clickedLinks.push('profile') }
+  ];
+  runtimeListener({ action: 'openProfileList', path: '/REL_User/Following' }, {}, (response) => {
+    assert.equal(response.clicked, true);
+  });
+  assert.deepEqual(clickedLinks, ['profile']);
+  docObj.body.querySelectorAll = () => [];
 
   docObj.querySelector = (selector) => selector === '[data-testid="AppTabBar_Profile_Link"]'
     ? { getAttribute: () => '/rel_user' }

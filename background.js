@@ -506,6 +506,7 @@ async function probeProfile(tabId, username) {
 
 async function openScanList(tabId, listUrl) {
   const target = new URL(listUrl);
+  const targetPath = target.pathname.toLowerCase();
   const reply = await chrome.tabs.sendMessage(tabId, {
     action: 'openProfileList',
     path: target.pathname
@@ -513,9 +514,13 @@ async function openScanList(tabId, listUrl) {
   if (reply?.clicked) {
     for (let attempt = 0; attempt < 12; attempt++) {
       const tab = await chrome.tabs.get(tabId);
-      const url = new URL(tab.url);
-      if (url.origin === target.origin && url.pathname === target.pathname && tab.status === 'complete') {
-        return;
+      if (tab.status === 'complete' && tab.url) {
+        try {
+          const url = new URL(tab.url);
+          if (url.origin === target.origin && url.pathname.toLowerCase() === targetPath) return;
+        } catch {
+          // The URL can be unavailable or invalid while the tab is navigating.
+        }
       }
       await sleep(250);
     }
@@ -919,12 +924,13 @@ async function handleScanFinalize(request) {
   }
 
   if (startFollowing) {
-    await startScan({
+    const following = await startScan({
       username: cleanUser,
       scanType: 'following',
       preloadedProfileCounts: request.profileCounts,
       batchStep: 2
     });
+    if (following.status === 'error') return { ...following, snapshot };
   }
   return { status: 'ok', snapshot };
 }
@@ -1222,19 +1228,21 @@ async function detectActiveXAccount() {
       account = detected?.account || null;
       signedOut = Boolean(detected?.signedOut);
     }
-    const freshTab = await chrome.tabs.get(targetTab.id).catch(() => null);
-    if (freshTab?.status !== 'complete' || freshTab.url !== targetTab.url) {
-      return { status: 'ok', message: 'X is loading. Try again once the page is ready.' };
-    }
-
     if (account) {
       swLog('info', 'detect.account_ok', `Detected @${account.username}`, null, {
         accountKey: account.username
       });
-    } else if (signedOut) {
+      return { status: 'ok', account };
+    }
+
+    const freshTab = await chrome.tabs.get(targetTab.id).catch(() => null);
+    if (freshTab?.status !== 'complete' || freshTab.url !== targetTab.url) {
+      return { status: 'ok', message: 'X is loading. Try again once the page is ready.' };
+    }
+    if (signedOut) {
       return { status: 'ok', account: null, reason: 'not_logged_in', message: 'X tab is signed out. Log in to x.com first.' };
     }
-    return { status: 'ok', account };
+    return { status: 'ok', account: null };
   } finally {
     if (temporaryTabId != null) {
       await chrome.tabs.remove(temporaryTabId).catch(() => {});

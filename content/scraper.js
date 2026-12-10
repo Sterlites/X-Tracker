@@ -1377,10 +1377,15 @@
         return true;
 
       case 'openProfileList': {
+        const targetPath = typeof message.path === 'string' ? message.path.toLowerCase() : '';
         const links = getPrimaryColumn().querySelectorAll('a[href]');
         const link = [...links].find((anchor) => {
-          const url = new URL(anchor.href, location.origin);
-          return url.origin === location.origin && url.pathname.toLowerCase() === message.path;
+          try {
+            const url = new URL(anchor.href, location.origin);
+            return url.origin === location.origin && url.pathname.toLowerCase() === targetPath;
+          } catch {
+            return false;
+          }
         });
         sendResponse({ clicked: Boolean(link) });
         link?.click();
