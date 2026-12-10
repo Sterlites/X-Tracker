@@ -110,7 +110,7 @@
    * Recursively collect timeline entries, users, cursors, and tweet records from a GraphQL JSON payload.
    * @param {Object} json
    */
-  function extractTimelinePayload(json) {
+  function extractTimelinePayload(json, { restUserList = false } = {}) {
     const users = [];
     const tweets = [];
     const seenUserKeys = new Set();
@@ -118,6 +118,11 @@
     let bottomCursor = null;
     let topCursor = null;
     let profileOwner = null;
+    if (restUserList) {
+      const cursor = json?.next_cursor_str ?? json?.data?.next_cursor_str ??
+        json?.next_cursor ?? json?.data?.next_cursor;
+      if (cursor && String(cursor) !== '0') bottomCursor = String(cursor);
+    }
 
     function addUser(u) {
       if (!u || u.unavailable) return;
@@ -149,6 +154,13 @@
         const parsedUser = normalizeGraphQLUser(node);
         if (parsedUser && !parsedUser.unavailable) {
           addUser(parsedUser);
+        }
+      }
+      if (restUserList && typeof node.screen_name === 'string') {
+        const restId = node.id_str || (Number.isSafeInteger(node.id) ? String(node.id) : null);
+        if (restId) {
+          addUser(normalizeGraphQLUser({ rest_id: restId, legacy: node }));
+          return;
         }
       }
 
@@ -191,7 +203,8 @@
       }
     }
 
-    walk(json);
+    const restUsers = restUserList ? (json?.users ?? json?.data?.users) : null;
+    walk(Array.isArray(restUsers) ? restUsers : json);
 
     return {
       users,

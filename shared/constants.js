@@ -14,7 +14,7 @@ export const SCAN_SCOPES = Object.freeze({
     id: 'followers',
     path: 'followers',
     label: 'Followers',
-    opNames: ['Followers']
+    opNames: ['Followers', '1.1/followers/list']
   },
   verified_followers: {
     id: 'verified_followers',
@@ -32,7 +32,7 @@ export const SCAN_SCOPES = Object.freeze({
     id: 'following',
     path: 'following',
     label: 'Following',
-    opNames: ['Following']
+    opNames: ['Following', '1.1/friends/list', '1.1/friends/following/list']
   }
 });
 
