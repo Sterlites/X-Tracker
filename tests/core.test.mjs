@@ -390,7 +390,7 @@ test('scanTabMode defaults to unthrottled dedicated active tab', async () => {
   assert.equal(DEFAULT_SETTINGS.scanTabMode, 'dedicated');
 });
 
-test('service worker clears active scan session before closing dedicated tab so onRemoved does not overwrite real error', async () => {
+test('service worker preserves scan errors and starts Following only after Followers completes', async () => {
   const sessionStore = new Map();
   const localStore = new Map();
   const idbStores = new Map();
@@ -399,6 +399,7 @@ test('service worker clears active scan session before closing dedicated tab so 
   const listeners = { onMessage: null, onRemoved: null };
   const events = [];
   let activeTabId = 10;
+  let hasProfileListLink = false;
 
   const makeReq = (executor) => {
     const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
@@ -468,6 +469,7 @@ test('service worker clears active scan session before closing dedicated tab so 
             const map = getStoreMap(name);
             return {
               get: (k) => trackReq(() => map.get(k)),
+              count: () => trackReq(() => map.size),
               getAll: () => trackReq(() => Array.from(map.values())),
               put: (v) => trackReq(() => putItem(name, v)),
               delete: (k) => trackReq(() => { map.delete(k); return undefined; }),
@@ -539,10 +541,18 @@ test('service worker clears active scan session before closing dedicated tab so 
         events.push(`tabs.remove:${id}`);
         await listeners.onRemoved?.(id);
       },
-      sendMessage: async (_id, msg) => {
+      sendMessage: async (id, msg) => {
         if (msg.action === 'pingScraper') return { ok: true };
         if (msg.action === 'probeProfileDom') return { followers: 12, following: 5, source: 'dom' };
-        if (msg.action === 'runGuidedScan') return { ok: true, status: 'started' };
+        if (msg.action === 'openProfileList' && hasProfileListLink) {
+          tabUrls.set(id, new URL(msg.path, tabUrls.get(id)).href);
+          events.push(`profile.link:${msg.path}`);
+          return { clicked: true };
+        }
+        if (msg.action === 'runGuidedScan') {
+          events.push(`scan.start:${msg.config.scanType}`);
+          return { ok: true, status: 'started' };
+        }
         return { ok: true };
       },
       onRemoved: { addListener: (fn) => { listeners.onRemoved = fn; } },
@@ -583,7 +593,7 @@ test('service worker clears active scan session before closing dedicated tab so 
     const dbMod = await import('../shared/db.js');
     const dispatch = (msg) => new Promise((resolve) => listeners.onMessage(msg, {}, resolve));
 
-    const startRes = await dispatch({ action: 'startScan', username: 'alice', scanType: 'followers' });
+    const startRes = await dispatch({ action: 'syncFollowersAndFollowing', username: 'alice' });
     assert.equal(startRes.status, 'scanning');
     assert.equal(activeTabId, 99);
 
@@ -601,6 +611,7 @@ test('service worker clears active scan session before closing dedicated tab so 
     assert.ok(removeSessionIdx >= 0 && removeTabIdx > removeSessionIdx, 'session must clear before tab closes');
     assert.equal(activeTabId, 10, 'original active tab should be restored');
     assert.equal(localStore.get('scanLiveState')?.error, 'Simulated list timeout.');
+    assert.ok(!events.includes('scan.start:following'), 'a failed Followers scan must stop the sync');
 
     // Verify structured telemetry logs were persisted and queryable/exportable
     const allLogs = await dbMod.listAppLogs({ limit: 50 });
@@ -613,6 +624,40 @@ test('service worker clears active scan session before closing dedicated tab so 
     const report = await dbMod.buildDiagnosticReport({ accountKey: 'alice', runtime: { test: true } });
     assert.equal(report.reportVersion, 1);
     assert.ok(report.logs.length >= 2);
+
+    const profileCounts = { followers: 12, following: 5, source: 'dom' };
+    const finish = (scanId, scanType, count) => dispatch({
+      action: 'scanFinalize',
+      scanId,
+      username: 'alice',
+      scanType,
+      expectedCount: count,
+      profileCounts,
+      users: Array.from({ length: count }, (_, index) => ({ username: `user_${index}` }))
+    });
+    hasProfileListLink = true;
+    const sync = await dispatch({ action: 'syncFollowersAndFollowing', username: 'alice' });
+    assert.ok(events.includes('profile.link:/alice/followers'));
+    assert.equal(localStore.get('scanLiveState').batchStep, 1);
+    const followerResult = await finish(sync.scanId, 'followers', 12);
+    assert.equal(followerResult.status, 'ok', followerResult.message);
+    const following = localStore.get('scanLiveState');
+    assert.equal(following.batchStep, 2);
+    assert.equal(following.scanType, 'following');
+    assert.notEqual(following.scanId, sync.scanId);
+    assert.equal(events.filter((event) => event === 'scan.start:following').length, 1);
+    assert.equal((await finish(sync.scanId, 'followers', 12)).status, 'error');
+    assert.equal(sessionStore.get('activeScanSession').scanId, following.scanId);
+    const followingResult = await finish(following.scanId, 'following', 5);
+    assert.equal(followingResult.status, 'ok', followingResult.message);
+    assert.equal(localStore.get('scanLiveState').message, 'Followers and Following scans completed.');
+    assert.equal(idbStores.get('accounts').get('alice').followerIds.length, 12);
+    assert.equal(idbStores.get('accounts').get('alice').followingIds.length, 5);
+    const dashboard = await dbMod.loadAccountDataset('alice');
+    assert.equal(dashboard.followers.length, 12);
+    assert.equal(dashboard.following.length, 5);
+    await dispatch({ action: 'scanProgress', scanId: following.scanId, progress: 90 });
+    assert.equal(localStore.get('scanLiveState').status, 'complete');
   } finally {
     delete globalThis.chrome;
     delete globalThis.indexedDB;
@@ -698,7 +743,7 @@ test('computeScanDiff validates 0-follower baseline and detects subsequent +1 fo
   assert.equal(scanOne.events[0].type, 'followed');
 });
 
-test('main-interceptor captures api.x.com GraphQL requests without /i/api prefix and emits telemetry', async () => {
+test('main-interceptor captures X GraphQL and REST responses from Fetch and JSON XHR', async () => {
   const vm = await import('node:vm');
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const code = fs.readFileSync(path.join(rootDir, 'content/main-interceptor.js'), 'utf8');
@@ -709,6 +754,7 @@ test('main-interceptor captures api.x.com GraphQL requests without /i/api prefix
 
   const sandbox = {
     URL,
+    AbortController,
     CustomEvent: class CustomEvent {
       constructor(type, init = {}) {
         this.type = type;
@@ -723,9 +769,21 @@ test('main-interceptor captures api.x.com GraphQL requests without /i/api prefix
         if (ev.type === 'x-tracker:telemetry') telemetryEvents.push(JSON.parse(ev.detail));
       }
     },
-    XMLHttpRequest: class FakeXHR {
+    XMLHttpRequest: class FakeXHR extends EventTarget {
+      status = 200;
+      responseType = 'json';
+      response = { users: [{ id_str: '45', screen_name: 'following_user' }] };
+
+      get responseText() {
+        throw new DOMException('responseText unavailable for JSON XHR', 'InvalidStateError');
+      }
+
+      getAllResponseHeaders() { return ''; }
       open() {}
-      send() {}
+      send() {
+        this.dispatchEvent(new Event('load'));
+        this.dispatchEvent(new Event('loadend'));
+      }
     },
     queueMicrotask,
     setTimeout
@@ -744,17 +802,32 @@ test('main-interceptor captures api.x.com GraphQL requests without /i/api prefix
   vm.runInNewContext(code, sandbox);
   await sandbox.window.fetch('https://api.x.com/graphql/abc123/Followers?variables=%7B%7D');
   await sandbox.window.fetch('https://api.x.com/graphql/def456/HomeSettings?variables=%7B%7D');
+  await sandbox.window.fetch('https://api.x.com/1.1/friends/following/list?cursor=0');
+  await sandbox.window.fetch(new URL('https://x.com/i/api/1.1/followers/list.json'));
   await new Promise((r) => setTimeout(r, 20));
+  const xhr = new sandbox.XMLHttpRequest();
+  xhr.open('GET', 'https://api.x.com/1.1/friends/following/list');
+  xhr.send();
+  xhr.response = null;
+  xhr.open('GET', 'https://api.x.com/1.1/friends/following/list');
+  xhr.send();
 
-  assert.equal(networkEvents.length, 1);
+  assert.equal(networkEvents.length, 5);
   assert.equal(networkEvents[0].op, 'Followers');
   assert.equal(networkEvents[0].status, 200);
+  assert.equal(networkEvents[1].op, '1.1/friends/following/list');
+  assert.equal(networkEvents[1].category, 'core');
+  assert.equal(networkEvents[2].op, '1.1/followers/list');
+  assert.equal(networkEvents[3].op, '1.1/friends/following/list');
+  assert.equal(networkEvents[3].json.users[0].screen_name, 'following_user');
+  assert.equal(networkEvents[4].json, null);
+  assert.equal(telemetryEvents.at(-1).error, 'xhr_empty_json_response');
   assert.ok(telemetryEvents.some((t) => t.kind === 'gql_matched' && t.op === 'Followers' && t.host === 'api.x.com'));
   assert.ok(telemetryEvents.some((t) => t.kind === 'gql_unmatched' && t.op === 'HomeSettings' && t.host === 'api.x.com'));
 });
 
 
-test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP 200 future x-rate-limit-reset', async () => {
+test('scraper accepts REST Following users and ignores rate-limit reset on HTTP 200', async () => {
   const vm = await import('node:vm');
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const parserCode = fs.readFileSync(path.join(rootDir, 'content/graphql-parser.js'), 'utf8');
@@ -839,7 +912,7 @@ test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP
         onMessage: { addListener: (fn) => { runtimeListener = fn; } },
         sendMessage: (payload, cb) => {
           sentMessages.push(payload);
-          cb?.({ status: 'ok' });
+          cb?.(payload.action === 'scanFinalize' ? { status: 'ok', snapshot: { isComplete: true } } : { status: 'ok' });
         }
       }
     },
@@ -853,6 +926,22 @@ test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP
   sandbox.__XTrackerGraphQL = parserSandbox.__XTrackerGraphQL;
 
   vm.runInNewContext(scraperCode, sandbox);
+
+  const profileLink = (path, innerText, title = null) => ({
+    href: `https://x.com${path}`,
+    innerText,
+    getAttribute: (name) => name === 'title' ? title : null
+  });
+  docObj.querySelectorAll = (selector) => selector === 'a[href]' ? [
+    profileLink('/rel_user/followers', '1.2K Followers'),
+    profileLink('/rel_user/verified_followers', '50 Followers'),
+    profileLink('/rel_user/following', '1.5K Following', '1,482 Following')
+  ] : [];
+  const profile = await new Promise((resolve) => runtimeListener(
+    { action: 'probeProfileDom', username: 'rel_user' }, {}, resolve
+  ));
+  assert.equal(profile.followers, null);
+  assert.equal(profile.following, 1482);
 
   const checkAccess = () => new Promise((resolve) => runtimeListener({ action: 'checkXAccess' }, {}, resolve));
   assert.equal((await checkAccess()).observerReady, false);
@@ -873,52 +962,30 @@ test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP
   runtimeListener(
     {
       action: 'runGuidedScan',
-      config: { scanId: 'scan_rl_test', username: 'rel_user', scanType: 'followers', expectedCount: 1 }
+      config: {
+        scanId: 'scan_rl_test',
+        username: 'rel_user',
+        scanType: 'following',
+        listOperations: ['Following', '1.1/friends/following/list'],
+        expectedCount: 1
+      }
     },
     {},
     (res) => { startAck = res; }
   );
   assert.equal(startAck?.ok, true);
 
-  // Dispatch HTTP 200 Followers with 1 user and a future x-rate-limit-reset (remaining=48)
+  // Dispatch HTTP 200 Following with 1 user and a future rate-limit reset.
   docObj.dispatchEvent({
     type: 'x-tracker:network',
     detail: JSON.stringify({
-      op: 'Followers',
+      op: '1.1/friends/following/list',
       category: 'core',
       status: 200,
       rateLimit: { limit: 50, remaining: 48, resetAtMs: Date.now() + 900_000 },
       json: {
-        data: {
-          user: {
-            result: {
-              timeline: {
-                timeline: {
-                  instructions: [
-                    {
-                      type: 'TimelineAddEntries',
-                      entries: [
-                        {
-                          content: {
-                            itemContent: {
-                              user_results: {
-                                result: {
-                                  rest_id: '555',
-                                  core: { screen_name: 'fan_one', name: 'Fan One' },
-                                  legacy: {}
-                                }
-                              }
-                            }
-                          }
-                        }
-                      ]
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
+        users: [{ id_str: '9007199254740993', screen_name: 'follow_one', name: 'Follow One' }],
+        next_cursor_str: '0'
       }
     })
   });
@@ -934,6 +1001,65 @@ test('graphql-parser reads relationship_counts fallback and scraper ignores HTTP
   assert.equal(errMsg, undefined, `unexpected scanError: ${errMsg?.error}`);
   assert.ok(finMsg, 'expected scanFinalize to run');
   assert.equal(finMsg.users.length, 1);
+  assert.equal(finMsg.users[0].username, 'follow_one');
+  assert.equal(finMsg.users[0].restId, '9007199254740993');
+
+  docObj.body.querySelector = (selector) => selector.includes('emptyState')
+    ? { innerText: 'No people to show' }
+    : null;
+  runtimeListener({
+    action: 'runGuidedScan',
+    config: {
+      scanId: 'scan_empty_following',
+      username: 'rel_user',
+      scanType: 'following',
+      scanLabel: 'Following',
+      expectedCount: 44
+    }
+  }, {}, (response) => assert.equal(response.ok, true));
+  const emptyDeadline = Date.now() + 4000;
+  const findEmptyError = () => sentMessages.find((m) => m.action === 'scanError' && m.scanId === 'scan_empty_following');
+  while (Date.now() < emptyDeadline && !findEmptyError()) {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  assert.match(findEmptyError()?.error ?? '', /X reports 44 for Following/);
+  assert.ok(!sentMessages.some((m) => m.action === 'scanFinalize' && m.scanId === 'scan_empty_following'));
+
+  const virtualSelector = 'li[data-index] > [role="link"][data-href]';
+  const link = (textContent, href) => ({
+    textContent,
+    href,
+    getAttribute: () => href
+  });
+  const virtualRow = (links) => ({
+    isConnected: true,
+    getAttribute: (attribute) => attribute === 'data-href' ? '/virtual_person' : null,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => selector === 'a[href]' ? links : []
+  });
+  const row = virtualRow([link('Virtual Person', '/virtual_person'), link('@virtual_person', '/virtual_person')]);
+  const unrelatedRow = virtualRow([link('@another_person', '/another_person')]);
+  docObj.body.querySelector = (selector) => selector === virtualSelector ? row : null;
+  docObj.body.querySelectorAll = (selector) => selector === virtualSelector ? [row, unrelatedRow] : [];
+  runtimeListener({
+    action: 'runGuidedScan',
+    config: {
+      scanId: 'scan_virtual_following',
+      username: 'rel_user',
+      scanType: 'following',
+      expectedCount: 1
+    }
+  }, {}, (response) => assert.equal(response.ok, true));
+  const domDeadline = Date.now() + 6000;
+  const findDomResult = () => sentMessages.find((m) => m.action === 'scanFinalize' && m.scanId === 'scan_virtual_following');
+  while (Date.now() < domDeadline && !findDomResult()) {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  const domResult = findDomResult();
+  assert.equal(domResult?.users.length, 1);
+  assert.equal(domResult.users[0].username, 'virtual_person');
+  assert.equal(domResult.users[0].name, 'Virtual Person');
 });
 
 test('dynamic scroll caps and scan timeout scale cleanly for large 15,000+ follower accounts', () => {

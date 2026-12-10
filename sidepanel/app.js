@@ -285,27 +285,38 @@ export function switchView(view) {
 
 // ================== Data Loading & Reactive Sync ==================
 
-async function refreshAllData() {
-  await migrateLegacyStorageIfNeeded();
-  appState.settings = await getSettings();
-  applyTheme(appState.settings.theme);
+let refreshVersion = 0;
 
-  appState.accounts = await listAccounts();
-  const stored = await getLocalStorage([STORAGE_KEYS.currentUser, STORAGE_KEYS.scanState]);
+async function refreshAllData() {
+  const version = ++refreshVersion;
+  await migrateLegacyStorageIfNeeded();
+  const [settings, accounts, stored] = await Promise.all([
+    getSettings(),
+    listAccounts(),
+    getLocalStorage([STORAGE_KEYS.currentUser])
+  ]);
+  if (version !== refreshVersion) return;
 
   let current = normalizeHandle(stored[STORAGE_KEYS.currentUser]);
-  if (!current || !appState.accounts.some((a) => a.accountKey === current)) {
-    current = appState.accounts[0]?.accountKey || null;
+  if (!current || !accounts.some((a) => a.accountKey === current)) {
+    current = accounts[0]?.accountKey || null;
     if (current) {
       await setLocalStorage({ [STORAGE_KEYS.currentUser]: current });
     }
   }
 
+  const dataset = current ? await loadAccountDataset(current) : null;
+  const scan = await getLocalStorage([STORAGE_KEYS.scanState]);
+  if (version !== refreshVersion) return;
+
+  appState.settings = settings;
+  applyTheme(settings.theme);
+  appState.accounts = accounts;
   appState.currentUser = current;
-  appState.dataset = current ? await loadAccountDataset(current) : null;
+  appState.dataset = dataset;
 
   renderHeaderAccountState();
-  renderLiveScanState(stored[STORAGE_KEYS.scanState] || null);
+  renderLiveScanState(scan[STORAGE_KEYS.scanState] || null);
   renderCheckpointBanner();
   renderActiveView();
   updateStorageEstimate();
@@ -414,6 +425,8 @@ function renderLiveScanState(live) {
   const pauseBtn = document.getElementById('pauseResumeScanBtn');
   const followersBtn = document.getElementById('scanFollowersBtn');
   const followingBtn = document.getElementById('scanFollowingBtn');
+  const syncBothBtn = document.getElementById('scanSyncBothBtn');
+  const resultMessage = document.getElementById('scanResultMessage');
 
   const status = live?.status || 'idle';
   const phase = live?.phase || 'idle';
@@ -422,6 +435,13 @@ function renderLiveScanState(live) {
 
   if (followersBtn) followersBtn.disabled = isScanning;
   if (followingBtn) followingBtn.disabled = isScanning;
+  if (syncBothBtn) syncBothBtn.disabled = isScanning;
+  if (resultMessage) {
+    const message = status === 'error' ? live.error :
+      (status === 'partial' || status === 'complete' ? live.message : '');
+    resultMessage.textContent = message || '';
+    resultMessage.hidden = !message;
+  }
 
   if (dot) {
     dot.dataset.state = isPaused ? 'paused' : status;
@@ -451,10 +471,16 @@ function renderLiveScanState(live) {
       else if (phase === 'rate_limited') statusText.textContent = `Rate limited (${countText})`;
       else if (phase === 'paused') statusText.textContent = `Paused (${countText})`;
       else statusText.textContent = `Scanning ${countText}`.trim();
+      if (live.batchStep) {
+        const label = SCAN_SCOPES[live.scanType]?.label || live.scanType;
+        statusText.textContent = `${live.batchStep}/2 ${label} · ${statusText.textContent}`;
+      }
     } else if (status === 'error') {
       statusText.textContent = 'Interrupted';
     } else if (status === 'complete') {
       statusText.textContent = 'Synced';
+    } else if (status === 'partial') {
+      statusText.textContent = 'Partial scan';
     } else {
       statusText.textContent = 'Ready';
     }
@@ -1405,18 +1431,17 @@ async function triggerScan(scanType, resumeScanId = null) {
     return;
   }
 
-  const res = await sendMsg({
-    action: 'startScan',
-    username: appState.currentUser,
-    scanType,
-    scanSource: 'manual',
-    resumeScanId
-  });
-
-  if (res?.status === 'error') {
-    showToast(res.message || 'Could not start scan.', 'error');
-  } else {
-    showToast(`Started ${SCAN_SCOPES[scanType]?.label || scanType} scan for @${appState.currentUser}`, 'info');
+  const username = appState.currentUser;
+  const syncBoth = scanType === 'both';
+  try {
+    const res = await sendMsg(syncBoth
+      ? { action: 'syncFollowersAndFollowing', username }
+      : { action: 'startScan', username, scanType, scanSource: 'manual', resumeScanId });
+    if (res?.status !== 'scanning') throw new Error(res?.message || 'Could not start scan.');
+    const label = syncBoth ? 'Followers and Following' : SCAN_SCOPES[scanType]?.label || scanType;
+    showToast(`Started ${label} sync for @${username}`, 'info');
+  } catch (error) {
+    showToast(error.message || 'Could not start scan.', 'error');
   }
 }
 
@@ -1537,8 +1562,7 @@ function setupEventHandlers() {
 
   document.getElementById('scanSyncBothBtn')?.addEventListener('click', async () => {
     document.getElementById('scanScopesPopover')?.hidePopover();
-    await triggerScan('followers');
-    showToast('Followers scan started. Run Following next once complete.', 'info');
+    await triggerScan('both');
   });
 
   document.getElementById('pauseResumeScanBtn')?.addEventListener('click', async (e) => {
@@ -1712,17 +1736,20 @@ function setupEventHandlers() {
     }, 5000);
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
+      const next = changes[STORAGE_KEYS.scanState]?.newValue;
       if (changes[STORAGE_KEYS.scanState]) {
-        renderLiveScanState(changes[STORAGE_KEYS.scanState].newValue);
-        const next = changes[STORAGE_KEYS.scanState].newValue;
+        renderLiveScanState(next);
         if (next?.status === 'error' && next?.error) {
           showToast(next.error, 'error', 4500);
         } else if (next?.status === 'complete') {
           showToast('Scan completed and saved locally.', 'success');
         }
       }
-      if (changes[STORAGE_KEYS.lastDbMutationAt] || changes[STORAGE_KEYS.currentUser]) {
-        refreshAllData();
+      if (changes[STORAGE_KEYS.lastDbMutationAt] || changes[STORAGE_KEYS.currentUser] ||
+          next?.status === 'complete' || next?.status === 'partial') {
+        void refreshAllData().catch((error) => {
+          showToast(error?.message || 'Could not reload saved scan data.', 'error');
+        });
       } else if (changes[STORAGE_KEYS.lastLogMutationAt] && appState.activeView === 'diagnostics') {
         const logListEl = document.getElementById('runtimeLogsList');
         if (logListEl) {

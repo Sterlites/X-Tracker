@@ -26,7 +26,7 @@
   ]);
 
   const CORE_OP_REGEX =
-    /(?:\/i\/api)?\/(?:graphql\/[^/]+\/(Followers|BlueVerifiedFollowers|Following|FollowersYouKnow|UserByScreenName|UserByRestId|UsersByRestIds|Viewer)|1\.1\/(?:followers|friends)\/(?:list|ids)\.json)/i;
+    /^(?:\/i\/api)?\/(?:graphql\/[^/]+\/(Followers|BlueVerifiedFollowers|Following|FollowersYouKnow|UserByScreenName|UserByRestId|UsersByRestIds|Viewer)|1\.1\/((?:followers|friends)\/(?:list|ids)|friends\/following\/list)(?:\.json)?)\/?$/i;
   const GQL_OP_REGEX = /(?:\/i\/api)?\/graphql\/[^/]+\/([A-Za-z0-9_]+)/;
   const REST_OP_REGEX = /(?:\/i\/api)?\/1\.1\/([A-Za-z0-9_./-]+?)(?:\.json)?$/i;
 
@@ -56,7 +56,7 @@
     if (coreMatch) {
       return {
         matched: true,
-        op: coreMatch[1] || 'RestUserList',
+        op: coreMatch[1] || `1.1/${coreMatch[2].toLowerCase()}`,
         category: 'core',
         host: url.host,
         path: url.pathname,
@@ -228,7 +228,7 @@
   const nativeFetch = window.fetch;
   if (typeof nativeFetch === 'function') {
     window.fetch = async function wrappedFetch(input) {
-      const rawUrl = typeof input === 'string' ? input : input?.url;
+      const rawUrl = input instanceof URL ? input.href : typeof input === 'string' ? input : input?.url;
       const opInfo = resolveOpInfo(rawUrl);
       const startedAt = Date.now();
 
@@ -347,11 +347,20 @@
             const rateLimit = extractRateLimit(parseXhrHeaders(this.getAllResponseHeaders()));
             let json = null;
             let parseError = null;
-            if (this.status >= 200 && this.status < 300 && this.responseText) {
+            if (this.status >= 200 && this.status < 300) {
               try {
-                json = JSON.parse(this.responseText);
-              } catch (err) {
-                parseError = err?.message || 'xhr_json_parse_failed';
+                if (this.responseType === 'json') {
+                  json = this.response;
+                  if (json == null) parseError = 'xhr_empty_json_response';
+                } else if (!this.responseType || this.responseType === 'text') {
+                  const text = this.responseText;
+                  if (text) json = JSON.parse(text);
+                  else parseError = 'xhr_empty_text_response';
+                } else {
+                  parseError = 'xhr_unsupported_response_type';
+                }
+              } catch {
+                parseError = 'xhr_json_parse_failed';
               }
             }
 

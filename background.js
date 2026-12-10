@@ -216,6 +216,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       case 'startScan':
         return await startScan(request);
 
+      case 'syncFollowersAndFollowing':
+        return await startScan({ username: request.username, scanType: 'followers', batchStep: 1 });
+
       case 'pauseScan':
         return await controlActiveScan('pauseScan', 'paused');
 
@@ -504,12 +507,32 @@ async function probeProfile(tabId, username) {
   return { followers: null, following: null, source: 'unknown' };
 }
 
+async function openScanList(tabId, listUrl) {
+  const target = new URL(listUrl);
+  const reply = await chrome.tabs.sendMessage(tabId, {
+    action: 'openProfileList',
+    path: target.pathname
+  }).catch(() => null);
+  if (reply?.clicked) {
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const tab = await chrome.tabs.get(tabId);
+      const url = new URL(tab.url);
+      if (url.origin === target.origin && url.pathname === target.pathname && tab.status === 'complete') {
+        return;
+      }
+      await sleep(250);
+    }
+  }
+  await navigateTabAndWait(tabId, listUrl, SCAN_PAGE_TIMEOUT_MS);
+}
+
 async function startScan({
   username,
   scanType = 'followers',
   scanSource = 'manual',
   resumeScanId = null,
-  preloadedProfileCounts = null
+  preloadedProfileCounts = null,
+  batchStep = null
 }) {
   const cleanUser = normalizeHandle(username);
   if (!cleanUser) {
@@ -552,6 +575,7 @@ async function startScan({
     username: cleanUser,
     scanType: scope.id,
     source: scanSource,
+    batchStep,
     state: 'starting',
     startedAt: Date.now(),
     lastHeartbeatAt: Date.now(),
@@ -565,11 +589,13 @@ async function startScan({
     scanId,
     username: cleanUser,
     scanType: scope.id,
+    batchStep,
     phase: 'profile',
     progress: 3,
     count: resumeCheckpoint?.users?.length || 0,
     expected: null,
-    error: null
+    error: null,
+    message: null
   });
 
   await chrome.alarms.create(SCAN_WATCHDOG_ALARM, { periodInMinutes: 1 });
@@ -585,6 +611,7 @@ async function startScan({
         username: cleanUser,
         scanType: scope.id,
         source: scanSource,
+        batchStep,
         state: 'probing',
         startedAt: Date.now(),
         lastHeartbeatAt: Date.now(),
@@ -622,7 +649,7 @@ async function startScan({
     });
 
     if (!preloadedProfileCounts) {
-      await navigateTabAndWait(tabInfo.tabId, listUrl, SCAN_PAGE_TIMEOUT_MS);
+      await openScanList(tabInfo.tabId, listUrl);
       await sleep(500);
     }
 
@@ -633,6 +660,7 @@ async function startScan({
       username: cleanUser,
       scanType: scope.id,
       source: scanSource,
+      batchStep,
       state: 'scanning',
       startedAt: Date.now(),
       lastHeartbeatAt: Date.now(),
@@ -647,6 +675,7 @@ async function startScan({
       username: cleanUser,
       scanType: scope.id,
       scanLabel: scope.label,
+      listOperations: scope.opNames,
       expectedCount: Number.isFinite(expectedCount) ? expectedCount : null,
       expectedSource: profileCounts?.source || 'profile',
       profileCounts,
@@ -787,17 +816,18 @@ async function handleScanCheckpoint(request) {
 
 async function handleScanProgress(request) {
   const active = await getSessionScan();
-  if (active) {
-    await setSessionScan({
-      ...active,
-      state: request.phase === 'paused' || request.phase === 'rate_limited' ? request.phase : 'scanning',
-      lastHeartbeatAt: Date.now()
-    });
+  if (!active || active.scanId !== request.scanId) {
+    return { status: 'ignored' };
   }
+  await setSessionScan({
+    ...active,
+    state: request.phase === 'paused' || request.phase === 'rate_limited' ? request.phase : 'scanning',
+    lastHeartbeatAt: Date.now()
+  });
 
   await publishLiveState({
     status: 'scanning',
-    scanId: request.scanId || active?.scanId || null,
+    scanId: active.scanId,
     phase: request.phase || 'scanning',
     progress: clampProgress(request.progress),
     count: Number.isFinite(request.count) ? request.count : null,
@@ -811,7 +841,12 @@ async function handleScanProgress(request) {
 
 async function handleScanFinalize(request) {
   const active = await getSessionScan();
+  if (!active || active.scanId !== request.scanId) {
+    return { status: 'error', message: 'This scan is no longer active.' };
+  }
   const cleanUser = normalizeHandle(request.username);
+  let snapshot;
+  let startFollowing = false;
 
   try {
     const diffOut = await commitScanResult({
@@ -828,6 +863,9 @@ async function handleScanFinalize(request) {
 
     const now = Date.now();
     const isComplete = Boolean(diffOut.snapshot.isComplete);
+    snapshot = diffOut.snapshot;
+    startFollowing = active.batchStep === 1 && request.scanType === 'followers' &&
+      isComplete && !request.partial;
     if (active?.source === 'auto' && isComplete) {
       const meta = (await chrome.storage.local.get([STORAGE_KEYS.autoScanMeta]))[STORAGE_KEYS.autoScanMeta] || {};
       await chrome.storage.local.set({
@@ -840,17 +878,28 @@ async function handleScanFinalize(request) {
       });
     }
 
-    await publishLiveState({
-      status: isComplete ? 'complete' : 'partial',
-      phase: isComplete ? 'complete' : 'partial',
-      progress: isComplete ? 100 : (diffOut.quality.coverage ? Math.min(99, Math.round(diffOut.quality.coverage * 100)) : 95),
-      count: diffOut.snapshot.count,
-      expected: diffOut.snapshot.expected,
-      lastQuality: diffOut.quality.qualityStatus,
-      message: isComplete
-        ? `Scan complete: ${diffOut.snapshot.count.toLocaleString()} accounts synced.`
-        : `Partial scan: collected ${diffOut.snapshot.count.toLocaleString()} of ${diffOut.snapshot.expected?.toLocaleString() || '?'}. Baseline stats preserved.`
-    });
+    if (!startFollowing) {
+      const label = SCAN_SCOPES[request.scanType]?.label || 'Scan';
+      let message = `${label} saved for @${cleanUser} (${snapshot.count.toLocaleString()} accounts).`;
+      if (!isComplete) {
+        const collected = snapshot.count.toLocaleString();
+        const count = snapshot.expected == null ? collected : `${collected} of ${snapshot.expected.toLocaleString()}`;
+        message = `${label} collected ${count} accounts for @${cleanUser}. Dashboard totals use the last complete scan.`;
+        if (snapshot.qualityStatus === 'failed' && snapshot.reason) message += ` ${snapshot.reason}`;
+        if (active?.batchStep === 1) message += ' Following was not started.';
+      } else if (active?.batchStep === 2) {
+        message = 'Followers and Following scans completed.';
+      }
+      await publishLiveState({
+        status: isComplete ? 'complete' : 'partial',
+        phase: isComplete ? 'complete' : 'partial',
+        progress: isComplete ? 100 : (diffOut.quality.coverage ? Math.min(99, Math.round(diffOut.quality.coverage * 100)) : 95),
+        count: snapshot.count,
+        expected: snapshot.expected,
+        lastQuality: diffOut.quality.qualityStatus,
+        message
+      });
+    }
 
     if (isComplete) {
       await maybeNotifyScanResult(cleanUser, diffOut);
@@ -864,10 +913,23 @@ async function handleScanFinalize(request) {
       gained: diffOut.snapshot.delta?.gained?.length || 0,
       lost: diffOut.snapshot.delta?.lost?.length || 0
     }, { scanId: request.scanId, accountKey: cleanUser });
-    return { status: 'ok', snapshot: diffOut.snapshot };
+  } catch (error) {
+    const message = error?.message || 'Failed to save scan data.';
+    await publishLiveState({ status: 'error', phase: 'error', error: message });
+    return { status: 'error', message };
   } finally {
     await releaseScanResources(active);
   }
+
+  if (startFollowing) {
+    await startScan({
+      username: cleanUser,
+      scanType: 'following',
+      preloadedProfileCounts: request.profileCounts,
+      batchStep: 2
+    });
+  }
+  return { status: 'ok', snapshot };
 }
 
 async function handleScanCancelled(request) {
@@ -884,6 +946,9 @@ async function handleScanCancelled(request) {
 
 async function handleScanError(request) {
   const active = await getSessionScan();
+  if (!active || active.scanId !== request.scanId) {
+    return { status: 'ignored' };
+  }
   const cleanUser = normalizeHandle(request.username || active?.username);
   const now = Date.now();
 

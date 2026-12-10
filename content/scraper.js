@@ -63,6 +63,7 @@
     stopMode: 'save', // 'save' | 'abort'
     activeScanId: null,
     activeAccountKey: null,
+    listOperations: null,
     passiveScopes: new Set(),
     gqlUsers: new Map(), // canonicalKey -> user
     gqlProfileCounts: null,
@@ -137,42 +138,17 @@
     return h ? `handle:${h}` : '';
   }
 
-  function parseLocalizedCount(raw) {
+  function parseExactProfileCount(raw) {
     if (typeof raw === 'number') return Number.isFinite(raw) ? Math.round(raw) : null;
     if (!raw) return null;
     const text = String(raw).trim();
-    const match = text.match(/(\d[\d\s.,\u00A0\u202F]*)\s*(mil|mio|тыс\.?|млн|mrd|K|M|B|T|万|萬|亿|億)?/i);
+    const match = text.match(/(\d[\d\s.,\u00A0\u202F]*)\s*(?:(mil|mio|тыс\.?|млн|mrd|K|M|B|T)(?!\p{L})|([万萬亿億]))?/iu);
     if (!match) return null;
-
-    const multipliers = {
-      k: 1_000, mil: 1_000, тыс: 1_000,
-      m: 1_000_000, mio: 1_000_000, млн: 1_000_000,
-      b: 1_000_000_000, mrd: 1_000_000_000, t: 1_000_000_000_000,
-      万: 10_000, 萬: 10_000, 亿: 100_000_000, 億: 100_000_000
-    };
-
-    let numToken = match[1].replace(/[\s\u00A0\u202F]/g, '');
-    const suffix = (match[2] || '').replace(/\.$/, '').toLowerCase();
-    const mult = suffix ? (multipliers[suffix] || 1) : 1;
-
-    if (numToken.includes(',') && numToken.includes('.')) {
-      numToken = numToken.lastIndexOf(',') > numToken.lastIndexOf('.')
-        ? numToken.replaceAll('.', '').replace(',', '.')
-        : numToken.replaceAll(',', '');
-    } else if (numToken.includes(',')) {
-      if (/^\d{1,3}(,\d{3})+$/.test(numToken) && mult === 1) {
-        numToken = numToken.replaceAll(',', '');
-      } else {
-        numToken = numToken.replaceAll(',', '.');
-      }
-    } else if (numToken.includes('.')) {
-      if (/^\d{1,3}(\.\d{3})+$/.test(numToken) && mult === 1) {
-        numToken = numToken.replaceAll('.', '');
-      }
-    }
-
-    const num = Number.parseFloat(numToken);
-    return Number.isFinite(num) ? Math.round(num * mult) : null;
+    if (match[2] || match[3]) return null;
+    const token = match[1].trim();
+    if (!/^\d+$|^\d{1,3}(?:[.,\s]\d{3})+$/.test(token)) return null;
+    const count = Number(token.replace(/[.,\s]/g, ''));
+    return Number.isSafeInteger(count) ? count : null;
   }
 
   function safeSendMessage(payload) {
@@ -234,7 +210,8 @@
       count: prev.count + 1,
       status: tel.status ?? prev.status,
       host: tel.host || prev.host,
-      category: tel.category
+      category: tel.category,
+      responseError: tel.kind === 'gql_matched' ? tel.error || null : null
     });
 
     if (tel.kind === 'http_error' || (Number.isFinite(tel.status) && tel.status >= 400)) {
@@ -318,14 +295,16 @@
       return;
     }
 
+    const restUserList = /^1\.1\/(?:followers\/list|friends\/(?:following\/)?list)$/.test(envelope.op);
     if (
       envelope.op === 'Followers' ||
       envelope.op === 'BlueVerifiedFollowers' ||
       envelope.op === 'Following' ||
       envelope.op === 'FollowersYouKnow' ||
-      envelope.op === 'RestUserList'
+      restUserList
     ) {
-      const extracted = parser.extractTimelinePayload(envelope.json);
+      if (state.listOperations && !state.listOperations.includes(envelope.op)) return;
+      const extracted = parser.extractTimelinePayload(envelope.json, { restUserList });
       state.gqlPayloadsReceived++;
       if (extracted.bottomCursor) {
         state.gqlBottomCursor = extracted.bottomCursor;
@@ -391,6 +370,8 @@
 
   // ================== Scoped DOM Helpers (Fallback & Page Diagnostics) ==================
 
+  const VIRTUAL_PROFILE_ROW = 'li[data-index] > [role="link"][data-href]';
+
   function getPrimaryColumn() {
     return (
       document.querySelector('[data-testid="primaryColumn"]') ||
@@ -401,12 +382,12 @@
   }
 
   function getScrollContainer() {
-    const primary = document.querySelector('[data-testid="primaryColumn"]');
-    if (primary && primary.scrollHeight > primary.clientHeight + 40) {
-      const style = getComputedStyle(primary);
-      if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
-        return primary;
-      }
+    const primary = getPrimaryColumn();
+    const row = primary?.querySelector(VIRTUAL_PROFILE_ROW);
+    for (let node = row?.parentElement || primary; node && node !== document.body; node = node.parentElement) {
+      if (node.scrollHeight <= node.clientHeight + 40 || !node.clientHeight) continue;
+      const overflow = getComputedStyle(node).overflowY;
+      if (overflow === 'auto' || overflow === 'scroll') return node;
     }
     return document.scrollingElement || document.documentElement;
   }
@@ -513,7 +494,10 @@
 
   function getUserCells(root) {
     const scope = root || getPrimaryColumn();
-    const allCells = scope.querySelectorAll('[data-testid="UserCell"]');
+    const allCells = new Set([
+      ...scope.querySelectorAll('[data-testid="UserCell"]'),
+      ...(scope === document ? getPrimaryColumn() : scope).querySelectorAll(VIRTUAL_PROFILE_ROW)
+    ]);
     const valid = [];
     for (const cell of allCells) {
       if (!cell || !cell.isConnected) continue;
@@ -525,6 +509,10 @@
       ) {
         continue;
       }
+      const virtualHref = cell.getAttribute('data-href');
+      if (virtualHref && !getVirtualProfileLinks(cell, virtualHref).some(
+        (link) => link.textContent?.trim().toLowerCase() === `@${normalizeHandle(virtualHref.slice(1))}`
+      )) continue;
       valid.push(cell);
     }
     return valid;
@@ -548,11 +536,20 @@
     return candidate;
   }
 
+  function getVirtualProfileLinks(cell, href) {
+    if (!/^\/[a-zA-Z0-9_]{1,15}$/.test(href) || !extractUsernameFromHref(href)) return [];
+    return Array.from(cell.querySelectorAll('a[href]')).filter(
+      (link) => link.getAttribute('href')?.toLowerCase() === href.toLowerCase()
+    );
+  }
+
   function extractUserFromDomCell(cell) {
     try {
       let profileHandle = null;
       let profileHref = '';
-      for (const link of cell.querySelectorAll('a[href]')) {
+      const virtualHref = cell.getAttribute('data-href');
+      const links = virtualHref ? getVirtualProfileLinks(cell, virtualHref) : cell.querySelectorAll('a[href]');
+      for (const link of links) {
         const candidate = extractUsernameFromHref(link.getAttribute('href'));
         if (candidate) {
           profileHandle = candidate;
@@ -560,10 +557,17 @@
           break;
         }
       }
+      const nameContainer = cell.querySelector('[data-testid="User-Name"]');
+      if (!profileHandle) {
+        const handle = (nameContainer?.textContent || '').match(/@([a-zA-Z0-9_]{1,15})(?![a-zA-Z0-9_])/);
+        if (handle) profileHandle = normalizeHandle(handle[1]);
+      }
       if (!profileHandle) return null;
 
       let name = profileHandle;
-      const nameContainer = cell.querySelector('[data-testid="User-Name"]');
+      if (virtualHref) {
+        name = links.map((link) => link.textContent?.trim()).find((label) => label && !label.startsWith('@')) || name;
+      }
       if (nameContainer) {
         for (const span of nameContainer.querySelectorAll('span')) {
           const t = (span.textContent || '').trim();
@@ -631,26 +635,26 @@
     const readLinkCount = (type) => {
       const candidates = [];
       for (const link of document.querySelectorAll('a[href]')) {
-        const href = (link.getAttribute('href') || '').toLowerCase();
-        const match =
-          type === 'followers'
-            ? href.includes(`/${clean}/followers`) || href.includes(`/${clean}/verified_followers`)
-            : href.includes(`/${clean}/following`);
-        if (!match) continue;
+        const path = new URL(link.href, location.origin).pathname.toLowerCase().replace(/\/$/, '');
+        if (path !== `/${clean}/${type}`) continue;
 
         const titleAttr = link.getAttribute('title');
         const aria = link.getAttribute('aria-label');
         const text = (link.innerText || link.textContent || '').trim();
         for (const raw of [titleAttr, aria, text]) {
-          const parsed = parseLocalizedCount(raw);
-          if (parsed !== null) candidates.push(parsed);
+          const parsed = parseExactProfileCount(raw);
+          if (parsed !== null) {
+            candidates.push(parsed);
+            break;
+          }
         }
       }
       return candidates.length ? Math.max(...candidates) : null;
     };
 
-    const followers = readLinkCount('followers');
-    const following = readLinkCount('following');
+    const matchingCounts = state.gqlProfileCounts?.username === clean ? state.gqlProfileCounts : null;
+    const followers = matchingCounts?.followers ?? readLinkCount('followers');
+    const following = matchingCounts?.following ?? readLinkCount('following');
 
     return {
       restId: state.gqlProfileCounts?.restId || null,
@@ -775,7 +779,7 @@
     let lastHandshakeAt = 0;
     let lastHeartbeatAt = 0;
     let nudgedScroll = 0;
-    let clickedRetry = false;
+    let retriedAt = null;
 
     queueLog('info', 'scan.wait_start', `Waiting for X user list on ${window.location.pathname}`, {
       expectedCount: config?.expectedCount ?? null,
@@ -784,18 +788,20 @@
 
     while (Date.now() - startedAt < maxWaitMs) {
       if (state.shouldStop) throw new Error('Scan stopped by user');
+      const elapsed = Date.now() - startedAt;
+      const primary = getPrimaryColumn();
       const issue = detectScopedPageIssue();
       if (issue) {
-        queueLog('warn', 'scan.page_issue', issue.message, {
-          code: issue.code,
-          path: window.location.pathname
-        });
-        throw new Error(issue.message);
+        if (issue.code !== 'x_error' || (retriedAt !== null && elapsed - retriedAt >= 3500)) {
+          queueLog('warn', 'scan.page_issue', issue.message, {
+            code: issue.code,
+            path: window.location.pathname
+          });
+          throw new Error(issue.message);
+        }
       }
 
-      const primary = getPrimaryColumn();
       const cells = getUserCells(document);
-      const elapsed = Date.now() - startedAt;
       const hasSpinner = Boolean(primary?.querySelector('[role="progressbar"]'));
 
       let readyReason = null;
@@ -803,24 +809,12 @@
         readyReason = 'gql_users';
       } else if (cells.length > 0) {
         readyReason = 'dom_cells';
-      } else if (isEmptyListState(primary)) {
+      } else if (!issue && isEmptyListState(primary)) {
         readyReason = 'empty_state';
       } else if (state.gqlPayloadsReceived > 0 && elapsed > 1200) {
         readyReason = 'gql_list_payload';
       } else if (config?.expectedCount === 0 && elapsed > 3000 && primary && !hasSpinner && cells.length === 0) {
         readyReason = 'expected_zero_settled';
-      } else if (
-        elapsed > 8000 &&
-        primary &&
-        !hasSpinner &&
-        cells.length === 0 &&
-        state.gqlPayloadsReceived === 0 &&
-        !document.hidden
-      ) {
-        // Fallback: if no GQL payloads, no DOM cells, no spinner, and not hidden after 8s,
-        // treat as empty/settled. This covers zero-follower accounts where X renders a plain
-        // empty page without an explicit emptyState data-testid.
-        readyReason = 'no_data_settled';
       }
 
       if (readyReason) {
@@ -842,7 +836,7 @@
 
       if (elapsed - lastHeartbeatAt >= 4500 && config?.scanId) {
         lastHeartbeatAt = elapsed;
-        safeSendMessage({
+        await safeSendMessage({
           action: 'scanProgress',
           scanId: config.scanId,
           phase: 'loading',
@@ -852,16 +846,19 @@
         });
       }
 
-      if (!clickedRetry && elapsed > 3000 && primary) {
+      if (retriedAt === null && elapsed > 3000 && primary) {
         for (const btn of primary.querySelectorAll('button, [role="button"]')) {
           const label = (btn.innerText || '').trim().toLowerCase();
           if (label === 'retry' || label === 'try again') {
-            clickedRetry = true;
+            retriedAt = elapsed;
             queueLog('warn', 'scan.retry_click', 'Clicked inline X Retry button', { elapsedMs: elapsed });
             btn.click();
             break;
           }
         }
+      }
+      if (issue?.code === 'x_error' && elapsed > 3500 && retriedAt === null) {
+        throw new Error(issue.message);
       }
 
       if ((nudgedScroll === 0 && elapsed > 4000) || (nudgedScroll === 1 && elapsed > 10_000)) {
@@ -886,7 +883,22 @@
       primaryPreview
     });
     await flushLogs();
-    throw new Error(`Timed out waiting for X user list to load (${diag}).`);
+    const label = config.scanLabel || 'account list';
+    const listRequests = (config.listOperations || []).map((op) => state.observedOps.get(op));
+    const statuses = listRequests.map((request) => request?.status);
+    if (statuses.includes(0)) {
+      throw new Error(`The X ${label} request failed before receiving a response. Check the connection and any content blocking for this X tab, then reopen the list.`);
+    }
+    if (statuses.includes(401) || statuses.includes(403)) {
+      throw new Error(`X denied access to the ${label} list. Open the list on X and confirm you can view it while signed in.`);
+    }
+    if (statuses.includes(429)) {
+      throw new Error(`X rate-limited the ${label} list. Wait before retrying.`);
+    }
+    if (listRequests.some((request) => request?.responseError)) {
+      throw new Error(`X returned the ${label} response, but X Tracker could not read it. Export a diagnostic report from Captures & Logs.`);
+    }
+    throw new Error(`X did not load the ${label} list in time. Open this account’s ${label} list on X while signed in and check whether the accounts appear.`);
   }
 
   async function runGuidedScan(config) {
@@ -900,6 +912,7 @@
     state.stopMode = 'save';
     state.activeScanId = config.scanId;
     state.activeAccountKey = normalizeHandle(config.username) || null;
+    state.listOperations = config.listOperations || null;
     state.gqlUsers.clear();
     state.gqlPayloadsReceived = 0;
     state.gqlBottomCursor = config.resumeCursor || null;
@@ -980,7 +993,7 @@
             pauseLabel: state.paused ? 'Resume' : 'Pause',
             status: state.paused ? 'Paused by user' : `Resuming (${collected.size} found)...`
           });
-          safeSendMessage({
+          void safeSendMessage({
             action: 'scanProgress',
             scanId: config.scanId,
             phase: state.paused ? 'paused' : 'scanning',
@@ -1030,21 +1043,19 @@
       });
       observer.observe(primary, { childList: true, subtree: true });
 
-      const drainSources = (includeDom = false) => {
+      const drainSources = () => {
         let added = 0;
         for (const u of state.gqlUsers.values()) {
           if (ingestUser(u)) added++;
         }
-        if (includeDom || state.gqlPayloadsReceived === 0 || collected.size === 0) {
-          for (const cell of getUserCells(primary)) {
-            const domUser = extractUserFromDomCell(cell);
-            if (domUser && ingestUser(domUser)) added++;
-          }
+        for (const cell of getUserCells(primary)) {
+          const domUser = extractUserFromDomCell(cell);
+          if (domUser && ingestUser(domUser)) added++;
         }
         return added;
       };
 
-      drainSources(true);
+      drainSources();
 
       // Confirm 0-follower/empty list without wasting unnecessary scroll retries
       let skipScrollLoop = false;
@@ -1052,12 +1063,10 @@
         collected.size === 0 &&
         !state.gqlBottomCursor &&
         (readyReason === 'empty_state' ||
-          readyReason === 'expected_zero_settled' ||
-          readyReason === 'no_data_settled' ||
-          (readyReason === 'gql_list_payload' && state.gqlUsers.size === 0))
+          readyReason === 'expected_zero_settled')
       ) {
         await sleep(350);
-        drainSources(true);
+        drainSources();
         if (collected.size === 0 && !detectScopedPageIssue()) {
           skipScrollLoop = true;
           stopReason = `empty_${readyReason}`;
@@ -1123,8 +1132,11 @@
         const beforeCount = collected.size;
         const beforeGqlPayloads = state.gqlPayloadsReceived;
 
-        // Targeted viewport/sentinel step scroll: 1.75x viewport ensures infinite scroll sentinel is triggered in 1 step
-        const stepPx = Math.max(850, Math.round((window.innerHeight || 800) * 1.75));
+        // Virtual lists only retain nearby rows, so consecutive viewports must overlap.
+        const viewport = scrollEl.clientHeight || window.innerHeight || 800;
+        const stepPx = primary.querySelector(VIRTUAL_PROFILE_ROW)
+          ? Math.max(1, Math.floor(viewport * 0.75))
+          : Math.max(850, Math.round(viewport * 1.75));
         const scrollBehavior = document.hidden ? 'instant' : 'smooth';
         if (scrollEl === document.scrollingElement || scrollEl === document.documentElement) {
           window.scrollBy({ top: stepPx, behavior: scrollBehavior });
@@ -1134,13 +1146,12 @@
 
         // State-of-the-art event-driven network synchronization
         // If GraphQL is active and we still need more users, await the next batch event directly
-        let gotNetworkBatch = false;
         if (
           (!expected || beforeCount < expected) &&
           (state.gqlPayloadsReceived > 0 || readyReason === 'gql_list_payload')
         ) {
           const networkWaitMs = Math.min(600, scrollDelay);
-          gotNetworkBatch = await waitForNetworkBatchOrTimeout(networkWaitMs);
+          await waitForNetworkBatchOrTimeout(networkWaitMs);
         }
 
         // Adaptive natural pacing delay
@@ -1148,7 +1159,7 @@
           Number.isFinite(state.rateLimitRemaining) && state.rateLimitRemaining <= 6 ? 900 : 0;
         await sleep(jitteredDelay(rateSlowdown > 0 ? rateSlowdown : BASE_SCROLL_DELAY_MS, JITTER_MS));
 
-        const addedFromDrain = drainSources(!gotNetworkBatch);
+        const addedFromDrain = drainSources();
         const afterCount = collected.size;
         const hadGqlGrowth =
           state.gqlPayloadsReceived > beforeGqlPayloads || state.gqlUsers.size > lastGqlSeenCount;
@@ -1191,7 +1202,7 @@
 
         if (Date.now() - lastProgressSentAt >= 750) {
           lastProgressSentAt = Date.now();
-          safeSendMessage({
+          await safeSendMessage({
             action: 'scanProgress',
             scanId: config.scanId,
             phase: 'scanning',
@@ -1291,7 +1302,17 @@
 
       const hasExpectedCount = Number.isFinite(config.expectedCount) && config.expectedCount >= 0;
       const isCountMatched = !hasExpectedCount || finalUsers.length >= config.expectedCount;
-      const isPartial = wasManualStop || !isCountMatched;
+      const confirmedEmpty = stopReason.startsWith('empty_');
+      if (!finalUsers.length && config.expectedCount > 0) {
+        const label = config.scanLabel || 'account list';
+        throw new Error(detectScopedPageIssue()?.message ||
+          `X reports ${config.expectedCount.toLocaleString()} for ${label}, but the scan could not read any entries. Open that list on X while signed in and confirm the list loads.`);
+      }
+      if (!finalUsers.length && !confirmedEmpty && !hasExpectedCount) {
+        throw new Error('X returned no readable accounts and the list could not be verified as empty.');
+      }
+      const reachedLimit = stopReason === 'max_time' || stopReason === 'max_scrolls';
+      const isPartial = wasManualStop || !isCountMatched || reachedLimit;
 
       const finalResponse = await safeSendMessage({
         action: 'scanFinalize',
@@ -1305,11 +1326,12 @@
         partial: isPartial
       });
 
-      if (finalResponse?.status === 'error') {
-        throw new Error(finalResponse.message || 'Failed to save scan data.');
+      if (finalResponse?.status !== 'ok' || !finalResponse.snapshot) {
+        throw new Error(finalResponse?.message || 'Could not verify that the scan was saved.');
       }
 
-      if (!isPartial) {
+      const savedComplete = finalResponse.snapshot.isComplete;
+      if (savedComplete) {
         hud?.updateHud({
           tone: 'success',
           status: `Complete · ${finalUsers.length.toLocaleString()} accounts synced`,
@@ -1326,7 +1348,7 @@
       }
       hud?.removeHud(2600);
 
-      return { status: isPartial ? 'partial' : 'complete', count: finalUsers.length };
+      return { status: savedComplete ? 'complete' : 'partial', count: finalUsers.length };
     } catch (error) {
       queueLog('error', 'scan.run_error', error?.message || 'Scan failed', {
         collected: collected.size,
@@ -1360,6 +1382,7 @@
       state.shouldStop = false;
       state.activeScanId = null;
       state.activeAccountKey = null;
+      state.listOperations = null;
     }
   }
 
@@ -1382,6 +1405,17 @@
           sendResponse(readProfileCountsFromPage(message.username));
         }, 250);
         return true;
+
+      case 'openProfileList': {
+        const links = getPrimaryColumn().querySelectorAll('a[href]');
+        const link = [...links].find((anchor) => {
+          const url = new URL(anchor.href, location.origin);
+          return url.origin === location.origin && url.pathname.toLowerCase() === message.path;
+        });
+        sendResponse({ clicked: Boolean(link) });
+        link?.click();
+        return false;
+      }
 
       case 'runGuidedScan':
         if (state.running) {
