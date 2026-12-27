@@ -351,6 +351,25 @@
     </form>
   </dialog>
 
+  <!-- Dialog: Import Backup Mode (Merge vs Replace) -->
+  <dialog id="importModeDialog" closedby="any" aria-labelledby="importModeTitle">
+    <div class="dialog-header">
+      <h2 class="dialog-title" id="importModeTitle">Import Backup Archive</h2>
+      <button type="button" class="icon-btn" data-close-dialog="importModeDialog" aria-label="Close">×</button>
+    </div>
+    <form method="dialog">
+      <div class="dialog-body">
+        <p id="importModeSummary"></p>
+        <p id="importModeWarning" class="field-hint"></p>
+      </div>
+      <div class="dialog-footer">
+        <button type="submit" value="cancel" class="btn-subtle">Cancel</button>
+        <button type="submit" value="replace" class="btn-danger" id="importReplaceBtn">Replace All</button>
+        <button type="submit" value="merge" class="btn-primary" id="importMergeBtn" style="flex:0 0 auto;" autofocus>Merge</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Hidden file input for JSON import -->
   <input type="file" id="importJsonInput" accept="application/json,.json" hidden>
 

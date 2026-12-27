@@ -6,6 +6,7 @@ export const APP_VERSION = '3.0.0';
 export const DB_NAME = 'XTrackerDB';
 export const DB_VERSION = 2;
 export const MAX_APP_LOGS = 600;
+export const MAX_DIAGNOSTIC_SNAPSHOTS = 100;
 
 export const USERNAME_REGEX = /^[a-zA-Z0-9_]{1,15}$/;
 

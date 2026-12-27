@@ -4,6 +4,7 @@
  */
 
 import { buildDiagnosticReport, exportArchiveBundle, importArchiveBundle } from '../shared/db.js';
+import { selectChartSnapshots } from '../shared/diff.js';
 import { buildCsv, buildMarkdownReport, normalizeHandle } from '../shared/utils.js';
 
 function triggerFileDownload(filename, content, mimeType) {
@@ -56,7 +57,7 @@ export function exportMarkdownAudit(dataset) {
   if (!dataset?.account) return;
   const safeUser = normalizeHandle(dataset.account.accountKey);
   const dateStamp = new Date().toISOString().slice(0, 10);
-  const latestSnap = dataset.snapshots?.[dataset.snapshots.length - 1] || null;
+  const latestSnap = selectChartSnapshots(dataset.snapshots).at(-1) || null;
   const renamed = (dataset.events || [])
     .filter((e) => e.type === 'renamed')
     .map((e) => {
@@ -104,11 +105,18 @@ export async function exportJsonArchive(accountKey = null) {
 }
 
 /**
+ * Read and parse a JSON archive file without mutating IndexedDB.
+ */
+export async function parseJsonArchiveFile(file) {
+  const text = await file.text();
+  return JSON.parse(text);
+}
+
+/**
  * Read and restore a JSON archive file.
  */
 export async function importJsonFile(file, { replace = false } = {}) {
-  const text = await file.text();
-  const parsed = JSON.parse(text);
+  const parsed = await parseJsonArchiveFile(file);
   return importArchiveBundle(parsed, { replace });
 }
 

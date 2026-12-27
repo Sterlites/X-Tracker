@@ -619,3 +619,58 @@ export function computeScanDiff({
     upgradedIdMap: Object.fromEntries(upgradedIdMap.entries())
   };
 }
+
+/**
+ * Determine whether a snapshot is a diagnostic-only row (profile probe or failed scan).
+ * @param {Object} snapshot
+ * @returns {boolean}
+ */
+export function isDiagnosticSnapshot(snapshot) {
+  return Boolean(snapshot && (snapshot.type === 'followers_probe' || snapshot.status === 'failed'));
+}
+
+/**
+ * Determine whether a snapshot represents a real completed scan suitable for trend charts.
+ * Excludes diagnostic rows (probes, failed scans) as well as partial/incomplete scans.
+ * @param {Object} snapshot
+ * @returns {boolean}
+ */
+export function isChartSnapshot(snapshot) {
+  if (!snapshot || isDiagnosticSnapshot(snapshot)) {
+    return false;
+  }
+  if (snapshot.status === 'partial' || snapshot.isComplete === false) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Filter and chronologically sort snapshots suitable for Overview trajectory charts and scan counts.
+ * @param {Array<Object>} snapshots
+ * @returns {Array<Object>}
+ */
+export function selectChartSnapshots(snapshots = []) {
+  return (Array.isArray(snapshots) ? snapshots : [])
+    .filter(isChartSnapshot)
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+}
+
+/**
+ * Identify the oldest diagnostic snapshot scanIds exceeding maxDiagnostic for a single account.
+ * Never returns complete, verified_complete, or non-failed scan snapshots.
+ * @param {Array<Object>} snapshots
+ * @param {number} maxDiagnostic
+ * @returns {Array<string>}
+ */
+export function selectDiagnosticSnapshotsToPrune(snapshots = [], maxDiagnostic = 100) {
+  const limit = Math.max(0, Number.isFinite(maxDiagnostic) ? Math.floor(maxDiagnostic) : 100);
+  const diagnostics = (Array.isArray(snapshots) ? snapshots : [])
+    .filter((s) => isDiagnosticSnapshot(s) && s?.scanId)
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+  if (diagnostics.length <= limit) {
+    return [];
+  }
+  return diagnostics.slice(limit).map((s) => s.scanId);
+}

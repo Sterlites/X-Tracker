@@ -10,9 +10,16 @@ import {
   DEFAULT_PRE_SAVE_FILTERS,
   DEFAULT_SETTINGS,
   MAX_APP_LOGS,
+  MAX_DIAGNOSTIC_SNAPSHOTS,
   STORAGE_KEYS
 } from './constants.js';
-import { computeScanDiff, evaluatePreSaveFilter, reconcileUserProfile } from './diff.js';
+import {
+  computeScanDiff,
+  evaluatePreSaveFilter,
+  isDiagnosticSnapshot,
+  reconcileUserProfile,
+  selectDiagnosticSnapshotsToPrune
+} from './diff.js';
 import { makeCanonicalId, makeScanId, normalizeHandle } from './utils.js';
 
 let dbPromise = null;
@@ -519,7 +526,73 @@ export async function deleteCheckpoint(scanId) {
 }
 
 /**
+ * Delete the oldest diagnostic snapshots (followers_probe / failed) for an account inside an active tx.
+ * @param {IDBObjectStore} snapshotStore
+ * @param {string} accountKey
+ * @param {number} maxDiagnostic
+ * @returns {Promise<number>}
+ */
+async function pruneAccountDiagnosticSnapshotsInTx(snapshotStore, accountKey, maxDiagnostic = MAX_DIAGNOSTIC_SNAPSHOTS) {
+  const index = snapshotStore.index('byAccountAt');
+  const snaps = await reqPromise(
+    index.getAll(IDBKeyRange.bound([accountKey, 0], [accountKey, Number.MAX_SAFE_INTEGER]))
+  );
+  const toDelete = selectDiagnosticSnapshotsToPrune(snaps, maxDiagnostic);
+  for (const scanId of toDelete) {
+    snapshotStore.delete(scanId);
+  }
+  return toDelete.length;
+}
+
+/**
+ * Prune old diagnostic snapshots (followers_probe and failed scans) while keeping all real scans intact.
+ * @param {string|null} accountKey - Optional account key; when omitted, prunes every tracked account.
+ * @param {{ maxDiagnostic?: number }} opts
+ * @returns {Promise<{ deletedCount: number }>}
+ */
+export async function pruneDiagnosticSnapshots(accountKey = null, { maxDiagnostic = MAX_DIAGNOSTIC_SNAPSHOTS } = {}) {
+  if (typeof indexedDB === 'undefined') {
+    return { deletedCount: 0 };
+  }
+  const db = await openDB();
+  const tx = db.transaction('snapshots', 'readwrite');
+  const store = tx.objectStore('snapshots');
+
+  let deletedCount = 0;
+  const key = accountKey ? normalizeHandle(accountKey) : null;
+  if (key) {
+    deletedCount = await pruneAccountDiagnosticSnapshotsInTx(store, key, maxDiagnostic);
+  } else {
+    const allSnaps = (await reqPromise(store.getAll())) || [];
+    const byAccount = new Map();
+    for (const snap of allSnaps) {
+      if (!snap?.accountKey) continue;
+      let list = byAccount.get(snap.accountKey);
+      if (!list) {
+        list = [];
+        byAccount.set(snap.accountKey, list);
+      }
+      list.push(snap);
+    }
+    for (const snaps of byAccount.values()) {
+      const toDelete = selectDiagnosticSnapshotsToPrune(snaps, maxDiagnostic);
+      for (const scanId of toDelete) {
+        store.delete(scanId);
+        deletedCount++;
+      }
+    }
+  }
+
+  await txPromise(tx);
+  if (deletedCount > 0) {
+    await touchDbMutation();
+  }
+  return { deletedCount };
+}
+
+/**
  * Record a failed or probe-only snapshot entry cleanly into snapshots store.
+ * Automatically prunes old diagnostic snapshots beyond MAX_DIAGNOSTIC_SNAPSHOTS.
  * @param {string} accountKey
  * @param {Object} snapshot
  */
@@ -536,12 +609,14 @@ export async function appendDiagnosticSnapshot(accountKey, snapshot) {
   }
   const timestamp = snapshot.timestamp || Date.now();
   const scanId = snapshot.scanId || makeScanId(snapshot.type || 'diag', timestamp);
-  tx.objectStore('snapshots').put({
+  const snapshotStore = tx.objectStore('snapshots');
+  snapshotStore.put({
     ...snapshot,
     scanId,
     accountKey: key,
     timestamp
   });
+  await pruneAccountDiagnosticSnapshotsInTx(snapshotStore, key, MAX_DIAGNOSTIC_SNAPSHOTS);
   await txPromise(tx);
   await touchDbMutation();
 }
@@ -642,10 +717,15 @@ export async function commitScanResult({
     profileStore.put(profile);
   }
 
-  writeTx.objectStore('snapshots').put({
+  const snapshotStore = writeTx.objectStore('snapshots');
+  const savedSnapshot = {
     ...diffOut.snapshot,
     profileCounts
-  });
+  };
+  snapshotStore.put(savedSnapshot);
+  if (isDiagnosticSnapshot(savedSnapshot)) {
+    await pruneAccountDiagnosticSnapshotsInTx(snapshotStore, key, MAX_DIAGNOSTIC_SNAPSHOTS);
+  }
 
   const eventStore = writeTx.objectStore('events');
   for (const ev of diffOut.events) {
@@ -967,20 +1047,40 @@ export async function importArchiveBundle(bundle, { replace = false } = {}) {
     ]);
   }
 
+  let accountsImported = 0;
   for (const acc of bundle.accounts) {
-    if (acc?.accountKey) accountStore.put(acc);
+    if (acc?.accountKey) {
+      accountStore.put(acc);
+      accountsImported++;
+    }
   }
+  let profilesImported = 0;
   for (const prof of bundle.profiles || []) {
-    if (prof?.id) profileStore.put(prof);
+    if (prof?.id) {
+      profileStore.put(prof);
+      profilesImported++;
+    }
   }
+  let snapshotsImported = 0;
   for (const snap of bundle.snapshots || []) {
-    if (snap?.scanId) snapshotStore.put(snap);
+    if (snap?.scanId) {
+      snapshotStore.put(snap);
+      snapshotsImported++;
+    }
   }
+  let eventsImported = 0;
   for (const ev of bundle.events || []) {
-    if (ev?.eventId) eventStore.put(ev);
+    if (ev?.eventId) {
+      eventStore.put(ev);
+      eventsImported++;
+    }
   }
+  let capturesImported = 0;
   for (const cap of bundle.captures || []) {
-    if (cap?.captureId) captureStore.put(cap);
+    if (cap?.captureId) {
+      captureStore.put(cap);
+      capturesImported++;
+    }
   }
 
   await txPromise(tx);
@@ -988,17 +1088,30 @@ export async function importArchiveBundle(bundle, { replace = false } = {}) {
   if (bundle.settings) {
     await saveSettings(bundle.settings);
   }
-  if (bundle.accounts.length > 0) {
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.currentUser]: bundle.accounts[0].accountKey
-    });
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    const firstKey = bundle.accounts.find((a) => a?.accountKey)?.accountKey || null;
+    if (replace) {
+      if (firstKey) {
+        await chrome.storage.local.set({ [STORAGE_KEYS.currentUser]: firstKey });
+      } else {
+        await chrome.storage.local.remove([STORAGE_KEYS.currentUser]);
+      }
+    } else if (firstKey) {
+      const existing = await chrome.storage.local.get([STORAGE_KEYS.currentUser]);
+      if (!existing?.[STORAGE_KEYS.currentUser]) {
+        await chrome.storage.local.set({ [STORAGE_KEYS.currentUser]: firstKey });
+      }
+    }
   }
   await touchDbMutation();
 
   return {
-    accountsImported: bundle.accounts.length,
-    profilesImported: (bundle.profiles || []).length,
-    snapshotsImported: (bundle.snapshots || []).length
+    mode: replace ? 'replace' : 'merge',
+    accountsImported,
+    profilesImported,
+    snapshotsImported,
+    eventsImported,
+    capturesImported
   };
 }
 

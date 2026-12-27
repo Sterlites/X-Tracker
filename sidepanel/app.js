@@ -13,14 +13,17 @@ import {
   deleteAccount,
   deleteCheckpoint,
   getSettings,
+  importArchiveBundle,
   listAccounts,
   listAppLogs,
   loadAccountDataset,
   migrateLegacyStorageIfNeeded,
+  pruneDiagnosticSnapshots,
   saveSettings,
   toggleWhitelist,
   upsertAccount
 } from '../shared/db.js';
+import { isDiagnosticSnapshot, selectChartSnapshots } from '../shared/diff.js';
 import {
   formatBytes,
   formatDateTime,
@@ -30,13 +33,13 @@ import {
   sanitizeAvatarUrl
 } from '../shared/utils.js';
 import { buildActivityBarsSvg, buildLineChartSvg } from './charts.js';
-import { initDialogs, openAddAccountDialog, showConfirmDialog } from './dialogs.js';
+import { initDialogs, openAddAccountDialog, openImportModeDialog, showConfirmDialog } from './dialogs.js';
 import {
   exportDiagnosticsReport,
   exportJsonArchive,
   exportMarkdownAudit,
   exportViewCsv,
-  importJsonFile
+  parseJsonArchiveFile
 } from './exports.js';
 
 const appState = {
@@ -552,7 +555,7 @@ function renderOverview(ds) {
     return;
   }
 
-  const realScans = (ds.snapshots || []).filter((s) => s.type !== 'followers_probe' && s.status !== 'failed');
+  const realScans = selectChartSnapshots(ds.snapshots);
   const events30 = (ds.events || []).filter((e) => e.at >= Date.now() - 30 * 86400_000);
   const gained30 = events30.filter((e) => e.type === 'followed' || e.type === 'refollowed').length;
   const lost30 = events30.filter((e) => e.type === 'unfollowed' || e.type === 'reunfollowed').length;
@@ -1302,9 +1305,31 @@ async function renderDiagnostics(ds) {
     logCard.className = 'section-card';
     const logHeader = document.createElement('div');
     logHeader.className = 'section-header';
+    const headerMeta = document.createElement('div');
+    headerMeta.style.display = 'flex';
+    headerMeta.style.alignItems = 'center';
+    headerMeta.style.gap = '8px';
+    const diagCount = ds.snapshots.filter(isDiagnosticSnapshot).length;
+    headerMeta.append(textNode('span', `${ds.snapshots.length} entries`, 'section-meta tabular'));
+    if (diagCount > 0) {
+      const pruneBtn = textNode('button', 'Prune Old', 'btn-subtle');
+      pruneBtn.type = 'button';
+      pruneBtn.style.minBlockSize = '26px';
+      pruneBtn.style.padding = '0.15rem 0.5rem';
+      pruneBtn.addEventListener('click', async () => {
+        const { deletedCount } = await pruneDiagnosticSnapshots(appState.currentUser);
+        if (deletedCount > 0) {
+          showToast(`Pruned ${deletedCount.toLocaleString()} old probe/failed snapshot(s).`, 'success');
+          await refreshAllData();
+        } else {
+          showToast('Diagnostic snapshots are already within the retention limit.', 'info');
+        }
+      });
+      headerMeta.append(pruneBtn);
+    }
     logHeader.append(
       textNode('h2', 'Scan & Probe History', 'section-title'),
-      textNode('span', `${ds.snapshots.length} entries`, 'section-meta tabular')
+      headerMeta
     );
 
     const logList = document.createElement('div');
@@ -1623,18 +1648,30 @@ function setupEventHandlers() {
     fileInput.value = '';
     if (!file) return;
 
-    const replace = await showConfirmDialog({
-      title: 'Restore Backup Archive',
-      message: 'Replace existing local data with this backup? Click Cancel to abort, or Confirm to restore.',
-      confirmLabel: 'Restore Backup'
+    let bundle;
+    try {
+      bundle = await parseJsonArchiveFile(file);
+      if (!bundle || bundle.schemaVersion !== 3 || !Array.isArray(bundle.accounts)) {
+        throw new Error('Unsupported backup format. Expected a v3 X Tracker JSON archive.');
+      }
+    } catch (err) {
+      showToast(err?.message || 'Backup import failed.', 'error');
+      return;
+    }
+
+    const mode = await openImportModeDialog({
+      fileName: file.name,
+      bundle,
+      existingAccountCount: appState.accounts.length
     });
-    if (!replace) return;
+    if (!mode) return;
 
     try {
-      const summary = await importJsonFile(file, { replace: true });
+      const summary = await importArchiveBundle(bundle, { replace: mode === 'replace' });
       await refreshAllData();
+      const verb = summary.mode === 'replace' ? 'Restored' : 'Merged';
       showToast(
-        `Restored ${summary.accountsImported} account(s) and ${summary.profilesImported} profiles.`,
+        `${verb} ${summary.accountsImported} account(s) and ${summary.profilesImported} profiles.`,
         'success'
       );
     } catch (err) {

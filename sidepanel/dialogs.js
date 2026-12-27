@@ -75,6 +75,49 @@ export function showConfirmDialog({ title = 'Confirm Action', message, confirmLa
 }
 
 /**
+ * Open Import Backup Mode dialog so the user chooses safely between merging into existing
+ * accounts or replacing all local data.
+ * @param {{ fileName?: string, bundle: Object, existingAccountCount?: number }} opts
+ * @returns {Promise<'merge'|'replace'|null>}
+ */
+export function openImportModeDialog({ fileName = 'backup.json', bundle, existingAccountCount = 0 }) {
+  const dlg = document.getElementById('importModeDialog');
+  const summaryEl = document.getElementById('importModeSummary');
+  const warningEl = document.getElementById('importModeWarning');
+
+  const accounts = Array.isArray(bundle?.accounts) ? bundle.accounts : [];
+  const handles = accounts.map((a) => `@${a.accountKey}`).filter(Boolean).slice(0, 4).join(', ');
+  const profileCount = (bundle?.profiles || []).length.toLocaleString();
+  const snapshotCount = (bundle?.snapshots || []).length.toLocaleString();
+  const more = accounts.length > 4 ? ` (+${accounts.length - 4} more)` : '';
+
+  summaryEl.textContent =
+    `Import ${fileName}: ${accounts.length} account(s)${handles ? ` (${handles}${more})` : ''}, ` +
+    `${profileCount} profiles, and ${snapshotCount} snapshots.`;
+
+  if (existingAccountCount > 0) {
+    warningEl.textContent =
+      `Merge keeps your ${existingAccountCount} existing local account(s) and updates matching records. ` +
+      `Replace All clears every local store before restoring this archive.`;
+  } else {
+    warningEl.textContent =
+      'Merge adds this archive cleanly into your empty local database. Replace All clears all stores first.';
+  }
+
+  return new Promise((resolve) => {
+    const onClose = () => {
+      const value = dlg.returnValue === 'merge' || dlg.returnValue === 'replace' ? dlg.returnValue : null;
+      dlg.returnValue = '';
+      dlg.removeEventListener('close', onClose);
+      resolve(value);
+    };
+    dlg.returnValue = '';
+    dlg.addEventListener('close', onClose);
+    dlg.showModal();
+  });
+}
+
+/**
  * Open Add Account dialog and return validated username or null.
  * @param {() => Promise<Object|null>} onDetectActive
  */
