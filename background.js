@@ -475,8 +475,9 @@ async function releaseScanResources(session) {
 
 // ================== Guided Scan Orchestration ==================
 
-async function probeProfile(tabId, username) {
+async function probeProfile(tabId, username, targetScope = 'followers') {
   await ensureContentScripts(tabId);
+  let bestPartial = null;
   for (let attempt = 1; attempt <= 6; attempt++) {
     await sleep(attempt === 1 ? 800 : 650);
     const res = await chrome.tabs.sendMessage(tabId, {
@@ -488,17 +489,46 @@ async function probeProfile(tabId, username) {
       swLog('warn', 'scan.probe_error', res.error, { attempt }, { accountKey: username });
       throw new Error(res.error);
     }
+
     if (res && (Number.isFinite(res.followers) || Number.isFinite(res.following))) {
-      swLog('info', 'scan.probe_ok', `Profile counts read (${res.source || 'dom'})`, {
-        attempt,
-        followers: res.followers,
-        following: res.following,
-        source: res.source
-      }, { accountKey: username });
-      return res;
+      bestPartial = {
+        ...(bestPartial || {}),
+        ...res,
+        followers: Number.isFinite(res.followers) ? res.followers : (bestPartial?.followers ?? null),
+        following: Number.isFinite(res.following) ? res.following : (bestPartial?.following ?? null)
+      };
+
+      const hasFollowers = Number.isFinite(bestPartial.followers);
+      const hasFollowing = Number.isFinite(bestPartial.following);
+      const targetSatisfied =
+        targetScope === 'following'
+          ? hasFollowing
+          : targetScope === 'followers'
+            ? hasFollowers
+            : (hasFollowers && hasFollowing);
+
+      if (targetSatisfied || (hasFollowers && hasFollowing)) {
+        swLog('info', 'scan.probe_ok', `Profile counts read (${bestPartial.source || 'dom'})`, {
+          attempt,
+          targetScope,
+          followers: bestPartial.followers,
+          following: bestPartial.following,
+          source: bestPartial.source
+        }, { accountKey: username });
+        return bestPartial;
+      }
     }
   }
-  swLog('warn', 'scan.probe_missing', 'Profile counts unavailable after polling', { attempts: 6 }, {
+  if (bestPartial) {
+    swLog('warn', 'scan.probe_partial', `Target count missing for ${targetScope} after polling`, {
+      targetScope,
+      followers: bestPartial.followers,
+      following: bestPartial.following,
+      source: bestPartial.source
+    }, { accountKey: username });
+    return bestPartial;
+  }
+  swLog('warn', 'scan.probe_missing', 'Profile counts unavailable after polling', { attempts: 6, targetScope }, {
     accountKey: username
   });
   return { followers: null, following: null, source: 'unknown' };
@@ -621,7 +651,7 @@ async function startScan({
         dedicatedTab: tabInfo.dedicatedTab,
         restoreTabId: tabInfo.restoreTabId || null
       });
-      profileCounts = await probeProfile(tabInfo.tabId, cleanUser);
+      profileCounts = await probeProfile(tabInfo.tabId, cleanUser, scope.id);
 
       // Persist latest profile metadata (restId, avatar, name)
       await upsertAccount(cleanUser, {
@@ -859,6 +889,7 @@ async function handleScanFinalize(request) {
       expectedSource: request.expectedSource || 'profile',
       scanSource: active?.source || 'manual',
       partial: Boolean(request.partial),
+      requireExpectedCount: request.scanType === 'followers' || request.scanType === 'following',
       profileCounts: request.profileCounts || null,
       scanId: request.scanId
     });
@@ -887,7 +918,7 @@ async function handleScanFinalize(request) {
         const collected = snapshot.count.toLocaleString();
         const count = snapshot.expected == null ? collected : `${collected} of ${snapshot.expected.toLocaleString()}`;
         message = `${label} collected ${count} accounts for @${cleanUser}. Dashboard totals use the last complete scan.`;
-        if (snapshot.qualityStatus === 'failed' && snapshot.reason) message += ` ${snapshot.reason}`;
+        if (snapshot.reason) message += ` ${snapshot.reason}`;
         if (active?.batchStep === 1) message += ' Following was not started.';
       } else if (active?.batchStep === 2) {
         message = 'Followers and Following scans completed.';
@@ -1117,7 +1148,7 @@ async function runAutoScanCycle(forceRun = false) {
   let tabInfo = null;
   try {
     tabInfo = await acquireScanTab(profileUrl, true);
-    const profileCounts = await probeProfile(tabInfo.tabId, username);
+    const profileCounts = await probeProfile(tabInfo.tabId, username, 'followers');
 
     const probeCount = profileCounts?.followers ?? null;
     await appendDiagnosticSnapshot(username, {

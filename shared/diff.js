@@ -121,10 +121,18 @@ export function reconcileUserProfile(existing, incoming, now = Date.now()) {
 
 /**
  * Evaluate scan quality and validity without rejecting small fast scans or ghost-adjusted counts.
- * @param {{ currentCount: number, expectedCount: number|null, previousCount: number, partial?: boolean }} params
+ * Fails closed when an expected profile count is missing on a scan that drops below the baseline
+ * or when requireExpectedCount is enabled.
+ * @param {{ currentCount: number, expectedCount: number|null, previousCount?: number, partial?: boolean, requireExpectedCount?: boolean }} params
  * @returns {{ isValid: boolean, qualityStatus: string, coverage: number|null, reason: string|null }}
  */
-export function evaluateScanQuality({ currentCount, expectedCount, previousCount = 0, partial = false }) {
+export function evaluateScanQuality({
+  currentCount,
+  expectedCount,
+  previousCount = 0,
+  partial = false,
+  requireExpectedCount = false
+}) {
   const hasExpected = Number.isFinite(expectedCount) && expectedCount >= 0;
   const coverage = hasExpected
     ? (expectedCount === 0 ? (currentCount === 0 ? 1 : 1) : Number((currentCount / expectedCount).toFixed(3)))
@@ -158,6 +166,22 @@ export function evaluateScanQuality({ currentCount, expectedCount, previousCount
   }
 
   if (coverage === null) {
+    if (previousCount > 0 && currentCount < previousCount) {
+      return {
+        isValid: true,
+        qualityStatus: 'partial',
+        coverage: null,
+        reason: `Unverified count drop (${currentCount} vs ${previousCount} previously) with no profile count baseline. Data and statistics preserved.`
+      };
+    }
+    if (requireExpectedCount && previousCount > 0) {
+      return {
+        isValid: true,
+        qualityStatus: 'partial',
+        coverage: null,
+        reason: 'Profile count unavailable; refusing to update baseline without a verified expected count.'
+      };
+    }
     return {
       isValid: true,
       qualityStatus: 'complete',
@@ -245,6 +269,7 @@ export function computeScanDiff({
   now = Date.now(),
   scanId,
   partial = false,
+  requireExpectedCount = false,
   preSaveFilters = DEFAULT_PRE_SAVE_FILTERS,
   priorLossIds = new Set(),
   priorActiveUnfollowerMap = new Map(),
@@ -372,20 +397,29 @@ export function computeScanDiff({
           ? prevMutualFollowerIds.length
           : prevFollowersIds.length;
 
+  const hadCoreBaseline =
+    scanType === 'following'
+      ? Boolean(account?.lastFollowingCheck) || prevFollowingIds.length > 0
+      : scanType === 'followers'
+        ? Boolean(account?.lastFollowersCheck) || prevFollowersIds.length > 0
+        : false;
+
   const quality = evaluateScanQuality({
     currentCount: currentIds.length,
     expectedCount,
     previousCount: previousListLength,
-    partial
+    partial,
+    requireExpectedCount: Boolean(requireExpectedCount && hadCoreBaseline)
   });
 
   const hasExpected = Number.isFinite(expectedCount) && expectedCount >= 0;
   // SOTA Completion Criteria: Only deemed complete and worthy of updating current stats
-  // when the initial number matches the final scan numbers (or when initial number was genuinely unknown).
+  // when quality passes and is not partial (and matches expected count whenever known,
+  // or when requireExpectedCount enforces a verified baseline count).
   const isCompleteAndWorthy =
     hasExpected
       ? currentIds.length >= expectedCount && !partial && quality.isValid
-      : !partial && quality.isValid;
+      : !partial && quality.isValid && quality.qualityStatus !== 'partial';
 
   if (scanType === 'followers') {
     const hadBaseline = Boolean(account?.lastFollowersCheck) || prevFollowersIds.length > 0;

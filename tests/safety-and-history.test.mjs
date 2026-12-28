@@ -589,3 +589,212 @@ test('repository JS files pass syntax check, HTML references exist, and sidepane
   }
   assert.ok(html.includes('id="importModeDialog"'), 'expected importModeDialog in sidepanel.html');
 });
+
+test('missing expectedCount NEVER corrupts baseline or emits false unfollows/refollows (496/515 regression)', () => {
+  const baselineIds = Array.from({ length: 515 }, (_, i) => String(i + 1));
+  const baselineAccount = {
+    accountKey: 'rohit_dwivedi',
+    username: 'rohit_dwivedi',
+    followerIds: baselineIds,
+    followingIds: [],
+    verifiedFollowerIds: [],
+    mutualFollowerIds: [],
+    whitelistIds: [],
+    activeUnfollowers: {},
+    activeNewFollowers: {},
+    refollowers: {},
+    lastFollowersCount: 515,
+    lastFollowersCheck: 1000,
+    scanCount: 50
+  };
+
+  // Case 1: Scraper returns 496/515 (only 3.7% drop!) with expectedCount: null and partial: false
+  const partialUsers496 = Array.from({ length: 496 }, (_, i) => ({ restId: String(i + 1), username: `u${i + 1}` }));
+  const qDrop = evaluateScanQuality({
+    currentCount: 496,
+    expectedCount: null,
+    previousCount: 515,
+    partial: false
+  });
+  assert.equal(qDrop.qualityStatus, 'partial', 'even a small unverified drop must be demoted to partial');
+
+  const diffDrop = computeScanDiff({
+    account: baselineAccount,
+    existingProfiles: {},
+    incomingUsers: partialUsers496,
+    scanType: 'followers',
+    expectedCount: null,
+    partial: false,
+    requireExpectedCount: true,
+    now: 2000,
+    scanId: 'unverified-drop'
+  });
+  assert.equal(diffDrop.snapshot.isComplete, false);
+  assert.equal(diffDrop.snapshot.status, 'partial');
+  assert.equal(diffDrop.account.followerIds.length, 515, 'baseline must stay at 515');
+  assert.equal(diffDrop.account.lastFollowersCount, 515, 'KPI count must stay at 515');
+  assert.equal(diffDrop.events.length, 0, 'zero false unfollowed events emitted');
+  assert.equal(Object.keys(diffDrop.account.activeUnfollowers).length, 0);
+
+  // Case 2: Even when currentCount >= previousCount (515), missing expectedCount with requireExpectedCount: true refuses update
+  const users515 = Array.from({ length: 515 }, (_, i) => ({ restId: String(i + 1), username: `u${i + 1}` }));
+  const qUnverified = evaluateScanQuality({
+    currentCount: 515,
+    expectedCount: null,
+    previousCount: 515,
+    requireExpectedCount: true
+  });
+  assert.equal(qUnverified.qualityStatus, 'partial');
+
+  const diffUnverified = computeScanDiff({
+    account: baselineAccount,
+    existingProfiles: {},
+    incomingUsers: users515,
+    scanType: 'followers',
+    expectedCount: null,
+    partial: false,
+    requireExpectedCount: true,
+    now: 3000,
+    scanId: 'unverified-equal'
+  });
+  assert.equal(diffUnverified.snapshot.isComplete, false);
+  assert.equal(diffUnverified.account.scanCount, 50, 'scanCount must not advance');
+
+  // Case 3: With verified expectedCount === 515 and 515 collected, scan completes cleanly
+  const diffVerified = computeScanDiff({
+    account: baselineAccount,
+    existingProfiles: {},
+    incomingUsers: users515,
+    scanType: 'followers',
+    expectedCount: 515,
+    partial: false,
+    requireExpectedCount: true,
+    now: 4000,
+    scanId: 'verified-515'
+  });
+  assert.equal(diffVerified.snapshot.isComplete, true);
+  assert.equal(diffVerified.snapshot.status, 'complete');
+  assert.equal(diffVerified.account.followerIds.length, 515);
+  assert.equal(diffVerified.account.scanCount, 51);
+
+  // Case 4: Brand-new account with NO prior baseline can still establish initial baseline if expectedCount is null
+  const emptyAcc = {
+    accountKey: 'brand_new',
+    username: 'brand_new',
+    followerIds: [],
+    followingIds: [],
+    verifiedFollowerIds: [],
+    mutualFollowerIds: [],
+    whitelistIds: [],
+    activeUnfollowers: {},
+    activeNewFollowers: {},
+    refollowers: {},
+    scanCount: 0
+  };
+  const firstScan = computeScanDiff({
+    account: emptyAcc,
+    existingProfiles: {},
+    incomingUsers: [{ restId: '1', username: 'first' }],
+    scanType: 'followers',
+    expectedCount: null,
+    requireExpectedCount: true,
+    now: 5000,
+    scanId: 'first-no-exp'
+  });
+  assert.equal(firstScan.snapshot.isComplete, true);
+  assert.equal(firstScan.account.followerIds.length, 1);
+});
+
+test('probeProfile waits for target scope count instead of stopping early when only following is present', async (t) => {
+  const sessionStore = new Map();
+  const localStore = new Map();
+  let onMessage = null;
+  let probeCalls = 0;
+  let capturedExpectedCount = undefined;
+  const onUpdatedListeners = new Set();
+  const tabUrls = new Map();
+
+  globalThis.chrome = {
+    sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    alarms: { create: async () => {}, clear: async () => true, get: async () => null, onAlarm: { addListener: () => {} } },
+    notifications: { create: async () => {}, onClicked: { addListener: () => {} } },
+    scripting: { executeScript: async () => [] },
+    runtime: {
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { onMessage = fn; } },
+      getURL: (p) => p
+    },
+    tabs: {
+      query: async () => [{ id: 1, url: 'https://x.com/home', status: 'complete' }],
+      create: async ({ url }) => {
+        tabUrls.set(2, url);
+        return { id: 2, url, status: 'complete' };
+      },
+      get: async (id) => ({ id, url: tabUrls.get(id) || 'https://x.com/alice', status: 'complete' }),
+      update: async (id, patch) => {
+        if (patch?.url) {
+          tabUrls.set(id, patch.url);
+          setTimeout(() => {
+            for (const fn of Array.from(onUpdatedListeners)) {
+              fn(id, { status: 'loading' }, { id, url: patch.url, status: 'loading' });
+              fn(id, { status: 'complete' }, { id, url: patch.url, status: 'complete' });
+            }
+          }, 0);
+        }
+        return { id, url: tabUrls.get(id) || 'https://x.com/alice', status: 'complete' };
+      },
+      remove: async () => {},
+      sendMessage: async (_id, msg) => {
+        if (msg.action === 'pingScraper') return { ok: true };
+        if (msg.action === 'probeProfileDom') {
+          probeCalls++;
+          // First 2 attempts return only following (followers still null); 3rd returns both!
+          if (probeCalls < 3) {
+            return { followers: null, following: 74, source: 'dom' };
+          }
+          return { followers: 515, following: 74, source: 'graphql' };
+        }
+        if (msg.action === 'openProfileList') return { clicked: false };
+        if (msg.action === 'runGuidedScan') {
+          capturedExpectedCount = msg.config.expectedCount;
+          return { ok: true, status: 'started' };
+        }
+        return { ok: true };
+      },
+      onRemoved: { addListener: () => {} },
+      onUpdated: {
+        addListener: (fn) => { onUpdatedListeners.add(fn); },
+        removeListener: (fn) => { onUpdatedListeners.delete(fn); }
+      }
+    },
+    storage: {
+      session: {
+        get: async (keys) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((k) => [k, sessionStore.get(k)])),
+        set: async (obj) => Object.entries(obj).forEach(([k, v]) => sessionStore.set(k, v)),
+        remove: async (k) => sessionStore.delete(k)
+      },
+      local: {
+        get: async (keys) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((k) => [k, localStore.get(k)])),
+        set: async (obj) => Object.entries(obj).forEach(([k, v]) => localStore.set(k, v)),
+        remove: async (k) => localStore.delete(k)
+      }
+    }
+  };
+  const env = createInMemoryEnv();
+  globalThis.indexedDB = env.indexedDBMock;
+  globalThis.IDBKeyRange = env.IDBKeyRangeMock;
+  t.after(() => {
+    delete globalThis.chrome;
+    delete globalThis.indexedDB;
+    delete globalThis.IDBKeyRange;
+  });
+
+  await import('../background.js?suite=probe-wait');
+  const dispatch = (msg) => new Promise((resolve) => onMessage(msg, {}, resolve));
+  const res = await dispatch({ action: 'startScan', username: 'alice', scanType: 'followers' });
+  assert.equal(res.status, 'scanning');
+  assert.equal(probeCalls, 3, 'probeProfile must keep polling until followers count is resolved');
+  assert.equal(capturedExpectedCount, 515, 'must wait for followers count before starting scan');
+});

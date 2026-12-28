@@ -1044,9 +1044,30 @@
       }
 
       let lastCheckpointAt = Date.now();
-      const expected = Number.isFinite(config.expectedCount) && config.expectedCount > 0
-        ? config.expectedCount
-        : null;
+      let stallRecoveryAttempts = 0;
+
+      const resolveExpectedCount = () => {
+        if (Number.isFinite(config.expectedCount) && config.expectedCount >= 0) {
+          return { count: config.expectedCount, source: config.expectedSource || 'profile' };
+        }
+        const match =
+          state.gqlProfileCounts &&
+          (!state.activeAccountKey || state.gqlProfileCounts.username === state.activeAccountKey)
+            ? state.gqlProfileCounts
+            : null;
+        if (match) {
+          const val = config.scanType === 'following'
+            ? match.following
+            : (config.scanType === 'followers' ? match.followers : null);
+          if (Number.isFinite(val) && val >= 0) {
+            return { count: val, source: 'graphql_late' };
+          }
+        }
+        return { count: null, source: config.expectedSource || 'unknown' };
+      };
+
+      const initialResolved = resolveExpectedCount();
+      let expected = initialResolved.count !== null && initialResolved.count > 0 ? initialResolved.count : null;
 
       while (!skipScrollLoop && !state.shouldStop && scrollCount < maxScrolls) {
         if (Date.now() - scanStartedAt > maxScanTimeMs) {
@@ -1154,6 +1175,10 @@
           await flushCheckpoint();
         }
 
+        const latestExpected = resolveExpectedCount();
+        if (latestExpected.count !== null && latestExpected.count > 0) {
+          expected = latestExpected.count;
+        }
         const expectedCountTarget = expected;
         const pct = expectedCountTarget
           ? Math.min(97, Math.round((afterCount / expectedCountTarget) * 100))
@@ -1193,6 +1218,20 @@
           break;
         }
         if (noNewCycles >= 6 && atScrollBottom) {
+          // Before declaring bottom_stalled when short of expected count, bounce slightly up & back
+          // to re-trigger virtualized IntersectionObserver pagination that occasionally misses a tick.
+          if (expected && afterCount < expected && stallRecoveryAttempts < 2 && !document.hidden) {
+            stallRecoveryAttempts++;
+            noNewCycles = 2;
+            const nudgePx = Math.max(400, Math.round((scrollEl.clientHeight || window.innerHeight || 800) * 0.8));
+            if (scrollEl === document.scrollingElement || scrollEl === document.documentElement) {
+              if (typeof window.scrollBy === 'function') window.scrollBy({ top: -nudgePx, behavior: 'instant' });
+            } else if (typeof scrollEl.scrollBy === 'function') {
+              scrollEl.scrollBy({ top: -nudgePx, behavior: 'instant' });
+            }
+            await sleep(750);
+            continue;
+          }
           stopReason = 'bottom_stalled';
           // Detect background-tab throttling: if we have an expected count, received very few
           // GraphQL pages, and coverage is catastrophically low, this is a throttling failure,
@@ -1270,19 +1309,22 @@
         showActions: false
       });
 
-      const hasExpectedCount = Number.isFinite(config.expectedCount) && config.expectedCount >= 0;
-      const isCountMatched = !hasExpectedCount || finalUsers.length >= config.expectedCount;
+      const resolvedFinal = resolveExpectedCount();
+      const finalExpectedCount = resolvedFinal.count;
+      const finalExpectedSource = resolvedFinal.source;
+      const hasExpectedCount = Number.isFinite(finalExpectedCount) && finalExpectedCount >= 0;
+      const isCountMatched = hasExpectedCount && finalUsers.length >= finalExpectedCount;
       const confirmedEmpty = stopReason.startsWith('empty_');
-      if (!finalUsers.length && config.expectedCount > 0) {
+      if (!finalUsers.length && finalExpectedCount > 0) {
         const label = config.scanLabel || 'account list';
         throw new Error(detectScopedPageIssue()?.message ||
-          `X reports ${config.expectedCount.toLocaleString()} for ${label}, but the scan could not read any entries. Open that list on X while signed in and confirm the list loads.`);
+          `X reports ${finalExpectedCount.toLocaleString()} for ${label}, but the scan could not read any entries. Open that list on X while signed in and confirm the list loads.`);
       }
       if (!finalUsers.length && !confirmedEmpty && !hasExpectedCount) {
         throw new Error('X returned no readable accounts and the list could not be verified as empty.');
       }
       const reachedLimit = stopReason === 'max_time' || stopReason === 'max_scrolls';
-      const isPartial = wasManualStop || !isCountMatched || reachedLimit;
+      const isPartial = wasManualStop || (!confirmedEmpty && !isCountMatched) || reachedLimit;
 
       const finalResponse = await safeSendMessage({
         action: 'scanFinalize',
@@ -1290,8 +1332,8 @@
         username: config.username,
         scanType: config.scanType,
         users: finalUsers,
-        expectedCount: config.expectedCount,
-        expectedSource: config.expectedSource,
+        expectedCount: finalExpectedCount,
+        expectedSource: finalExpectedSource,
         profileCounts: config.profileCounts,
         partial: isPartial
       });
@@ -1311,8 +1353,8 @@
       } else {
         hud?.updateHud({
           tone: 'paused',
-          status: `Partial scan (${finalUsers.length.toLocaleString()}/${config.expectedCount || '?'}) · Baseline preserved`,
-          progress: hasExpectedCount ? Math.min(99, Math.round((finalUsers.length / config.expectedCount) * 100)) : 100,
+          status: `Partial scan (${finalUsers.length.toLocaleString()}/${finalExpectedCount ?? '?'}) · Baseline preserved`,
+          progress: hasExpectedCount && finalExpectedCount > 0 ? Math.min(99, Math.round((finalUsers.length / finalExpectedCount) * 100)) : 100,
           showActions: false
         });
       }

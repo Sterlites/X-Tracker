@@ -632,6 +632,7 @@ export async function commitScanResult({
   expectedSource = 'profile',
   scanSource = 'manual',
   partial = false,
+  requireExpectedCount = false,
   profileCounts = null,
   scanId = makeScanId(scanType),
   now = Date.now()
@@ -694,6 +695,7 @@ export async function commitScanResult({
     now,
     scanId,
     partial,
+    requireExpectedCount,
     preSaveFilters: settings.preSaveFilters,
     priorLossIds,
     priorActiveUnfollowerMap: new Map(Object.entries(account.activeUnfollowers || {})),
