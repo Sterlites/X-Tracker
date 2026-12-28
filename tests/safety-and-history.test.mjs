@@ -798,3 +798,17 @@ test('probeProfile waits for target scope count instead of stopping early when o
   assert.equal(probeCalls, 3, 'probeProfile must keep polling until followers count is resolved');
   assert.equal(capturedExpectedCount, 515, 'must wait for followers count before starting scan');
 });
+
+test('manifest.json version stays synced with APP_VERSION and renders in the sidepanel header', async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'manifest.json'), 'utf8'));
+  const { APP_VERSION } = await import('../shared/constants.js');
+  const html = fs.readFileSync(path.join(ROOT_DIR, 'sidepanel.html'), 'utf8');
+
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/, 'manifest version must be valid X.Y.Z semver');
+  assert.equal(APP_VERSION, manifest.version, 'APP_VERSION must match manifest.json version');
+  assert.match(
+    html,
+    /<div class="brand">[\s\S]*?<h1 class="brand-title">X Tracker<\/h1>[\s\S]*?id="appVersionBadge"/,
+    'expected #appVersionBadge next to X Tracker title inside .brand'
+  );
+});

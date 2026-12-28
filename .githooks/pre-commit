@@ -1,0 +1,21 @@
+#!/bin/sh
+# Auto-bump patch version in manifest.json and shared/constants.js on every commit
+# unless the staged changes already update the version.
+set -e
+
+if [ "${SKIP_VERSION_BUMP:-0}" = "1" ]; then
+  exit 0
+fi
+
+STAGED=$(git diff --cached --name-only)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+# Skip if manifest.json already has a version change staged in this commit
+if git diff --cached -- manifest.json | grep -qE '^\+\s*"version"\s*:'; then
+  exit 0
+fi
+
+node scripts/bump-version.mjs --patch
+git add manifest.json shared/constants.js

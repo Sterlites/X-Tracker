@@ -2,7 +2,7 @@
  * Shared constants across Service Worker, Side Panel, and shared utilities.
  */
 
-export const APP_VERSION = '3.0.0';
+export const APP_VERSION = '3.0.1';
 export const DB_NAME = 'XTrackerDB';
 export const DB_VERSION = 2;
 export const MAX_APP_LOGS = 600;

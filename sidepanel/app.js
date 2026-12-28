@@ -5,7 +5,7 @@
  * chunked list rendering, and ARIA/keyboard-compliant tabs & popovers.
  */
 
-import { SCAN_SCOPES, STORAGE_KEYS } from '../shared/constants.js';
+import { APP_VERSION, SCAN_SCOPES, STORAGE_KEYS } from '../shared/constants.js';
 import {
   appendAppLog,
   buildDiagnosticReport,
@@ -1730,7 +1730,18 @@ function setupEventHandlers() {
   }
 }
 
+function renderAppVersion() {
+  const badge = document.getElementById('appVersionBadge');
+  if (!badge) return;
+  const manifestVersion = HAS_EXTENSION_API ? chrome.runtime.getManifest?.()?.version : null;
+  const version = manifestVersion || APP_VERSION;
+  badge.textContent = `v${version}`;
+  badge.title = `X Tracker v${version}`;
+  badge.setAttribute('aria-label', `Extension version ${version}`);
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
+  renderAppVersion();
   setupEventHandlers();
   await refreshAllData();
 });
